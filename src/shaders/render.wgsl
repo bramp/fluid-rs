@@ -226,7 +226,7 @@ fn composite_obstacle(uv: vec2<f32>, color: vec3<f32>, obs: vec4<f32>, shaded_ro
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    if is_3d_mode() {
+    if is_3d_view() {
         return vec4<f32>(render_3d_volume(in.uv), 1.0);
     }
 

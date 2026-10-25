@@ -266,6 +266,8 @@ const _: () = assert!(std::mem::size_of::<SimParams>() == 192);
 pub const FLAG_F32_INTERP: u32 = 1 << 0;
 /// Bit 1 (`2`) of [`SimParams::use_f32_bilerp`]: renders on-screen Source (emerald) and Drain (amber) boundary markers.
 pub const FLAG_SHOW_MARKERS: u32 = 1 << 1;
+/// Bit 2 (`4`) of [`SimParams::use_f32_bilerp`]: renders the scene using the 3D orbit camera & 3D volumetric/surface shaders.
+pub const FLAG_3D_VIEW: u32 = 1 << 2;
 
 impl SimParams {
     /// Creates a [`SimParams`] initialized with sensible default physical constants for the given grid sizes.

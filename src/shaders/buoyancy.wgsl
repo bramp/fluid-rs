@@ -54,15 +54,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
 
         // Compute the horizontal cross-sectional mean $\bar{\phi}(y)$ across open fluid voxels at height `uvw.y`.
+        // Using 5 direct integer `textureLoad` samples instead of 11 8-tap `trilerp` calls reduces
+        // texture fetches from 176 down to 10 per voxel (17x faster in 3D!).
         var phi_sum = 0.0;
         var fluid_weight = 0.0;
-        let num_samples = 11;
+        let d_dims_i = vec3<i32>(dye_dims());
+        let d_y = clamp(i32(uvw.y * f32(d_dims_i.y)), 0, d_dims_i.y - 1);
+        let d_z = clamp(i32(uvw.z * f32(d_dims_i.z)), 0, d_dims_i.z - 1);
+        let num_samples = 5;
         for (var i = 0; i < num_samples; i = i + 1) {
             let sample_u = (f32(i) + 0.5) / f32(num_samples);
-            let sample_uvw = vec3<f32>(sample_u, uvw.y, uvw.z);
-            let sample_obs = trilerp(obs_in, sample_uvw, sim_dims());
+            let s_x = clamp(i32(sample_u * f32(dims.x)), 0, dims.x - 1);
+            let sample_obs = textureLoad(obs_in, vec3<i32>(s_x, coords.y, coords.z), 0);
             if !is_obstacle_solid(sample_obs) {
-                let s_dye = trilerp(dye_in, sample_uvw, dye_dims());
+                let d_x = clamp(i32(sample_u * f32(d_dims_i.x)), 0, d_dims_i.x - 1);
+                let s_dye = textureLoad(dye_in, vec3<i32>(d_x, d_y, d_z), 0);
                 let s_phi = clamp(s_dye.a, 0.0, 1.0);
                 if max(s_phi, s_dye.r) <= 0.62 {
                     phi_sum += s_phi;

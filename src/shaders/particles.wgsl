@@ -110,7 +110,7 @@ fn vs_particle(
     var out: ParticleVertexOutput;
     let tint = mix(vec3<f32>(0.84, 0.64, 0.40), vec3<f32>(0.98, 0.95, 0.88), fract(particle.x * 17.3 + particle.y * 31.7));
 
-    if !is_3d_mode() {
+    if !is_3d_view() {
         let ndc_x = particle.x * 2.0 - 1.0;
         let ndc_y = 1.0 - particle.y * 2.0;
         out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
@@ -118,9 +118,14 @@ fn vs_particle(
         return out;
     }
 
-    // 3D Orbit Camera Projection: map UVW in `[0, 1]^3` to world-space `[-0.5, 0.5]^3`
-    // (with `+Y` pointing upward in world space so `world_y = 0.5 - particle.y`).
-    let world_pos = vec3<f32>(particle.x - 0.5, 0.5 - particle.y, particle.z - 0.5);
+    // 3D Orbit Camera Projection:
+    // - In 3D River mode (`scenario_mode == 1`), horizontal `(u, v)` maps to `(X, Z)` on the shallow water surface (`y = -0.08`).
+    // - In 3D Vessel modes (`MilkCoffee`, `Guinness`, `Sandbox`), `UVW` maps to `(x - 0.5, 0.5 - y, z - 0.5)`.
+    let world_pos = select(
+        vec3<f32>(particle.x - 0.5, 0.5 - particle.y, particle.z - 0.5),
+        vec3<f32>(particle.x - 0.5, -0.08, particle.y - 0.5),
+        params.scenario_mode == 1u,
+    );
     let yaw = params.camera_yaw;
     let pitch = params.camera_pitch;
     let dist = max(params.camera_distance, 0.8);

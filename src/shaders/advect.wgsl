@@ -208,13 +208,15 @@ fn advect_dye_predictor(@builtin(global_invocation_id) id: vec3<u32>) {
     let coords = vec3<i32>(id);
     let uvw = texel_to_uvw(coords, inv_dye_dims());
     let s_dims = sim_dims();
-    if is_obstacle_solid(trilerp(obs_in, uvw, s_dims)) {
-        let val = select(
-            obstacle_boundary_dye(source_in, uvw, coords),
-            vec4<f32>(0.0),
-            params.bubble_slip_velocity > 0.0,
-        );
-        textureStore(field_out, coords, val);
+    let obs_here = trilerp(obs_in, uvw, s_dims);
+    if is_obstacle_solid(obs_here) {
+        // Fast O(1) early exit for exterior solid voxels (`obs.x > 0.90` or bubble mode):
+        // avoids 56 `textureLoad`s per exterior voxel in `obstacle_boundary_dye`!
+        if obs_here.x > 0.90 || params.bubble_slip_velocity > 0.0 {
+            textureStore(field_out, coords, vec4<f32>(0.0));
+        } else {
+            textureStore(field_out, coords, obstacle_boundary_dye(source_in, uvw, coords));
+        }
         return;
     }
 
@@ -248,13 +250,13 @@ fn advect_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     let inv_d = inv_dye_dims();
     let uvw = texel_to_uvw(coords, inv_d);
     let s_dims = sim_dims();
-    if is_obstacle_solid(trilerp(obs_in, uvw, s_dims)) {
-        let val = select(
-            obstacle_boundary_dye(source_in, uvw, coords),
-            vec4<f32>(0.0),
-            params.bubble_slip_velocity > 0.0,
-        );
-        textureStore(field_out, coords, val);
+    let obs_here = trilerp(obs_in, uvw, s_dims);
+    if is_obstacle_solid(obs_here) {
+        if obs_here.x > 0.90 || params.bubble_slip_velocity > 0.0 {
+            textureStore(field_out, coords, vec4<f32>(0.0));
+        } else {
+            textureStore(field_out, coords, obstacle_boundary_dye(source_in, uvw, coords));
+        }
         return;
     }
 
@@ -300,13 +302,13 @@ fn maccormack_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     let coords = vec3<i32>(id);
     let uvw = texel_to_uvw(coords, inv_dye_dims());
     let s_dims = sim_dims();
-    if is_obstacle_solid(trilerp(obs_in, uvw, s_dims)) {
-        let val = select(
-            obstacle_boundary_dye(phi_hat_in, uvw, coords),
-            vec4<f32>(0.0),
-            params.bubble_slip_velocity > 0.0,
-        );
-        textureStore(field_out, coords, val);
+    let obs_here = trilerp(obs_in, uvw, s_dims);
+    if is_obstacle_solid(obs_here) {
+        if obs_here.x > 0.90 || params.bubble_slip_velocity > 0.0 {
+            textureStore(field_out, coords, vec4<f32>(0.0));
+        } else {
+            textureStore(field_out, coords, obstacle_boundary_dye(phi_hat_in, uvw, coords));
+        }
         return;
     }
 

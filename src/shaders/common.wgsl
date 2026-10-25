@@ -52,8 +52,16 @@ struct SimParams {
     splat_pos_z: f32,
 };
 
+// Returns `true` if the physics grid has multiple Z slices (`sim_depth > 1`).
 fn is_3d_mode() -> bool {
     return params.sim_depth > 1.5;
+}
+
+// Returns `true` if the 3D Orbit Camera & 3D Volumetric/Surface Renderer are active.
+// Note: In 3D `RiverRocks` mode, the shallow river runs fast 2.5D horizontal physics (`sim_depth == 1`)
+// while rendering in 3D (`is_3d_view() == true`)!
+fn is_3d_view() -> bool {
+    return (params.use_f32_bilerp & 4u) != 0u || params.sim_depth > 1.5;
 }
 
 fn sim_dims() -> vec3<f32> {

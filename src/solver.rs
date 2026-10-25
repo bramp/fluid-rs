@@ -1036,36 +1036,70 @@ impl FluidSolver {
             }
 
             if self.enable_sor_pressure {
+                // Pre-create the two ping-pong BindGroups (`read -> write` and `write -> read`) once
+                // and record all Red-Black SOR sweeps inside a SINGLE `wgpu::ComputePass`!
+                // This eliminates ~34 compute pass barriers and ~33 driver bind-group allocations per frame.
+                let sor_bg_ab = self.create_pp_bg(
+                    device,
+                    "sor_bg_ab",
+                    &self.pressure.read.view,
+                    &self.divergence.view,
+                    &self.pressure.write.view,
+                );
+                let sor_bg_ba = self.create_pp_bg(
+                    device,
+                    "sor_bg_ba",
+                    &self.pressure.write.view,
+                    &self.divergence.view,
+                    &self.pressure.read.view,
+                );
                 let sweeps = self.jacobi_iterations.div_ceil(2);
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sor_pressure_pass"),
+                    timestamp_writes: None,
+                });
                 for _ in 0..sweeps {
-                    for pipeline in [&self.sor_red_pipeline, &self.sor_black_pipeline] {
-                        let sor_bg = self.create_pp_bg(
-                            device,
-                            "sor_bg",
-                            &self.pressure.read.view,
-                            &self.divergence.view,
-                            &self.pressure.write.view,
-                        );
-                        dispatch_compute_pass(encoder, "sor_pass", pipeline, &sor_bg, sim_wg);
-                        self.pressure.swap();
-                    }
+                    cpass.set_pipeline(&self.sor_red_pipeline);
+                    cpass.set_bind_group(0, &sor_bg_ab, &[]);
+                    cpass.dispatch_workgroups(sim_wg.0, sim_wg.1, sim_wg.2);
+
+                    cpass.set_pipeline(&self.sor_black_pipeline);
+                    cpass.set_bind_group(0, &sor_bg_ba, &[]);
+                    cpass.dispatch_workgroups(sim_wg.0, sim_wg.1, sim_wg.2);
                 }
+                drop(cpass);
+                // Each Red+Black sweep performs 2 swaps (`read -> write -> read`), leaving `read` current.
             } else {
-                for _ in 0..self.jacobi_iterations {
-                    let jacobi_bg = self.create_pp_bg(
-                        device,
-                        "jacobi_bg",
-                        &self.pressure.read.view,
-                        &self.divergence.view,
-                        &self.pressure.write.view,
-                    );
-                    dispatch_compute_pass(
-                        encoder,
-                        "jacobi_pass",
-                        &self.jacobi_pipeline,
-                        &jacobi_bg,
-                        sim_wg,
-                    );
+                let jacobi_bg_ab = self.create_pp_bg(
+                    device,
+                    "jacobi_bg_ab",
+                    &self.pressure.read.view,
+                    &self.divergence.view,
+                    &self.pressure.write.view,
+                );
+                let jacobi_bg_ba = self.create_pp_bg(
+                    device,
+                    "jacobi_bg_ba",
+                    &self.pressure.write.view,
+                    &self.divergence.view,
+                    &self.pressure.read.view,
+                );
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("jacobi_pressure_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.jacobi_pipeline);
+                for i in 0..self.jacobi_iterations {
+                    let bg = if i % 2 == 0 {
+                        &jacobi_bg_ab
+                    } else {
+                        &jacobi_bg_ba
+                    };
+                    cpass.set_bind_group(0, bg, &[]);
+                    cpass.dispatch_workgroups(sim_wg.0, sim_wg.1, sim_wg.2);
+                }
+                drop(cpass);
+                if self.jacobi_iterations % 2 == 1 {
                     self.pressure.swap();
                 }
             }
@@ -1140,23 +1174,29 @@ impl FluidSolver {
 
             // Pass 7b: Conservative Finite-Volume Richardson-Zaki Drift-Flux & Capillary Drainage.
             if self.params.bubble_slip_velocity > 0.0 {
-                for _ in 0..2 {
-                    let drift_bg = self.create_advect_bg(
-                        device,
-                        "drift_flux_bg",
-                        &self.dye.read.view,
-                        &self.dye.write.view,
-                        &self.dye.read.view,
-                    );
-                    dispatch_compute_pass(
-                        encoder,
-                        "drift_flux_dye_pass",
-                        &self.drift_flux_dye_pipeline,
-                        &drift_bg,
-                        dye_wg,
-                    );
-                    self.dye.swap();
-                }
+                let drift_bg_ab = self.create_advect_bg(
+                    device,
+                    "drift_flux_bg_ab",
+                    &self.dye.read.view,
+                    &self.dye.write.view,
+                    &self.dye.read.view,
+                );
+                let drift_bg_ba = self.create_advect_bg(
+                    device,
+                    "drift_flux_bg_ba",
+                    &self.dye.write.view,
+                    &self.dye.read.view,
+                    &self.dye.write.view,
+                );
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("drift_flux_dye_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.drift_flux_dye_pipeline);
+                cpass.set_bind_group(0, &drift_bg_ab, &[]);
+                cpass.dispatch_workgroups(dye_wg.0, dye_wg.1, dye_wg.2);
+                cpass.set_bind_group(0, &drift_bg_ba, &[]);
+                cpass.dispatch_workgroups(dye_wg.0, dye_wg.1, dye_wg.2);
             }
         }
 

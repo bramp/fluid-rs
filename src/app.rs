@@ -17,7 +17,7 @@ use crate::camera::screen_uv_to_volume_uvw;
 use crate::gpu_context::GpuContext;
 use crate::scenarios::{ScenarioMode, apply_scenario};
 use crate::solver::FluidSolver;
-use crate::uniforms::{BrushTool, DisplayMode, FLAG_F32_INTERP, FLAG_SHOW_MARKERS};
+use crate::uniforms::{BrushTool, DisplayMode, FLAG_3D_VIEW, FLAG_F32_INTERP, FLAG_SHOW_MARKERS};
 
 /// Default resolution (`512x512x1`) for the 2D physics grids.
 const SIM_RES_2D: u32 = 512;
@@ -28,8 +28,15 @@ const DYE_RES_2D: u32 = 1024;
 /// Default resolution (`64x64x64`) for the 3D volumetric physics grids (`262,144` voxels).
 const SIM_RES_3D: u32 = 64;
 
-/// Default resolution (`128x128x128`) for the 3D volumetric dye grid (`2,097,152` voxels).
-const DYE_RES_3D: u32 = 128;
+/// Default resolution (`64x64x64`) for the 3D volumetric dye grid (`262,144` voxels, 8x faster than 128³;
+/// user can switch between `64³`, `96³`, and `128³` in the sidebar).
+const DYE_RES_3D: u32 = 64;
+
+/// Horizontal resolution (`256x256x1`) for the 3D Shallow River (`RiverRocks` in 3D mode).
+const SIM_RES_RIVER_3D: u32 = 256;
+
+/// Horizontal dye resolution (`512x512x1`) for the 3D Shallow River (`RiverRocks` in 3D mode).
+const DYE_RES_RIVER_3D: u32 = 512;
 
 /// Holds the initialized GPU context, fluid solver, `egui` renderer, and interactive UI/mouse state.
 pub struct AppState {
@@ -41,6 +48,8 @@ pub struct AppState {
 
     /// Whether the simulation is running in 3D Volumetric Mode (`true`, default) or 2D Classic Mode (`false`).
     pub is_3d_mode: bool,
+    /// Smoothed frame duration in milliseconds for the live FPS / frame-time indicator.
+    pub frame_time_ms: f32,
     /// Currently selected scenario preset (`MilkCoffee`, `RiverRocks`, `Guinness`, `Sandbox`).
     pub scenario_mode: ScenarioMode,
     /// Currently selected visualization mode in the UI.
@@ -90,6 +99,9 @@ impl AppState {
             DYE_RES_3D,
             DYE_RES_3D,
         );
+        solver.jacobi_iterations = 20;
+        solver.params.particle_count = 16_384;
+        solver.params.use_f32_bilerp |= FLAG_3D_VIEW;
         solver.clear(&gpu.queue);
         let display_mode = apply_scenario(
             ScenarioMode::MilkCoffee,
@@ -126,6 +138,7 @@ impl AppState {
             egui_state,
             egui_renderer,
             is_3d_mode: true,
+            frame_time_ms: 16.6,
             scenario_mode: ScenarioMode::MilkCoffee,
             display_mode,
             brush_tool: BrushTool::FluidAndDye,
@@ -294,6 +307,37 @@ impl AppState {
         }
     }
 
+    /// Ensures the GPU grid dimensions match `(self.is_3d_mode, self.scenario_mode)`.
+    ///
+    /// - **3D `RiverRocks`**: Uses a fast 2.5D Shallow-Water grid (`256×256×1` physics / `512×512×1` dye)
+    ///   rendered in 3D via `FLAG_3D_VIEW` (giving 4x higher horizontal resolution and 16x faster physics).
+    /// - **3D Volumetric Vessels (`MilkCoffee`, `Guinness`, `Sandbox`)**: Uses a `64×64×64` 3D voxel grid.
+    /// - **2D Classic Mode**: Uses a `512×512×1` physics grid and `1024×1024×1` dye grid.
+    fn sync_grid_for_mode_and_scenario(&mut self) {
+        let (target_sim, target_sim_d, target_dye, target_dye_d, target_sor_iters) =
+            if !self.is_3d_mode {
+                (SIM_RES_2D, 1, DYE_RES_2D, 1, 35)
+            } else if self.scenario_mode == ScenarioMode::RiverRocks {
+                (SIM_RES_RIVER_3D, 1, DYE_RES_RIVER_3D, 1, 24)
+            } else {
+                (SIM_RES_3D, SIM_RES_3D, DYE_RES_3D, DYE_RES_3D, 20)
+            };
+
+        self.solver.jacobi_iterations = target_sor_iters;
+        if self.solver.velocity.width != target_sim || self.solver.velocity.depth != target_sim_d {
+            self.solver.resize_all_grids(
+                &self.gpu.device,
+                &self.gpu.queue,
+                target_sim,
+                target_sim,
+                target_sim_d,
+                target_dye,
+                target_dye,
+                target_dye_d,
+            );
+        }
+    }
+
     /// Executes one full frame: builds the `egui` UI, dispatches fluid compute passes,
     /// renders the fluid viewport, composites the `egui` panel, and presents the swapchain frame.
     fn render_frame(&mut self) {
@@ -328,39 +372,29 @@ impl AppState {
 
         if let Some(enable_3d) = actions.requested_dimension_toggle {
             self.is_3d_mode = enable_3d;
-            if enable_3d {
-                self.splat_radius = 0.045;
-                self.solver.resize_all_grids(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    SIM_RES_3D,
-                    SIM_RES_3D,
-                    SIM_RES_3D,
-                    DYE_RES_3D,
-                    DYE_RES_3D,
-                    DYE_RES_3D,
-                );
-            } else {
-                self.splat_radius = 0.025;
-                self.solver.resize_all_grids(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    SIM_RES_2D,
-                    SIM_RES_2D,
-                    1,
-                    DYE_RES_2D,
-                    DYE_RES_2D,
-                    1,
-                );
-            }
+            self.splat_radius = if enable_3d { 0.045 } else { 0.025 };
             actions.requested_scenario = Some(self.scenario_mode);
         }
 
         if let Some(new_res) = actions.requested_dye_res {
-            let depth = if self.is_3d_mode { new_res } else { 1 };
+            let depth = if self.solver.velocity.depth > 1 {
+                new_res
+            } else {
+                1
+            };
             self.solver
                 .resize_dye_grid(&self.gpu.device, &self.gpu.queue, new_res, new_res, depth);
             if self.scenario_mode == ScenarioMode::Guinness {
+                self.solver.params.use_f32_bilerp =
+                    (if self.use_f32_bilerp {
+                        FLAG_F32_INTERP
+                    } else {
+                        0
+                    }) | (if self.show_boundary_markers {
+                        FLAG_SHOW_MARKERS
+                    } else {
+                        0
+                    }) | (if self.is_3d_mode { FLAG_3D_VIEW } else { 0 });
                 apply_scenario(
                     self.scenario_mode,
                     &mut self.solver.params,
@@ -374,7 +408,18 @@ impl AppState {
         }
 
         if let Some(scen) = actions.requested_scenario {
+            self.sync_grid_for_mode_and_scenario();
             self.solver.clear(&self.gpu.queue);
+            self.solver.params.use_f32_bilerp =
+                (if self.use_f32_bilerp {
+                    FLAG_F32_INTERP
+                } else {
+                    0
+                }) | (if self.show_boundary_markers {
+                    FLAG_SHOW_MARKERS
+                } else {
+                    0
+                }) | (if self.is_3d_mode { FLAG_3D_VIEW } else { 0 });
             self.display_mode = apply_scenario(
                 scen,
                 &mut self.solver.params,
@@ -404,7 +449,7 @@ impl AppState {
             FLAG_SHOW_MARKERS
         } else {
             0
-        });
+        }) | (if self.is_3d_mode { FLAG_3D_VIEW } else { 0 });
         self.solver.params.obstacle_brush_mode = if !self.is_3d_mode && self.right_mouse_down {
             BrushTool::PaintObstacle as u32
         } else {

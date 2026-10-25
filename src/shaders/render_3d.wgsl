@@ -23,6 +23,24 @@ fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, box_min: vec3<f32>, box_max: vec
     return vec2<f32>(t_near, t_far);
 }
 
+// Analytical ray-cylinder intersection against $x^2 + z^2 \le R^2$ so rays outside the
+// 3D Coffee Mug or 3D Guinness Pint Glass skip volumetric raymarching in O(1) (0 steps!).
+fn intersect_cylinder_xz(ro: vec3<f32>, rd: vec3<f32>, radius: f32) -> vec2<f32> {
+    let a = rd.x * rd.x + rd.z * rd.z;
+    let b = 2.0 * (ro.x * rd.x + ro.z * rd.z);
+    let c = ro.x * ro.x + ro.z * ro.z - radius * radius;
+    if a < 1e-6 {
+        return select(vec2<f32>(1e5, -1e5), vec2<f32>(-1e5, 1e5), c <= 0.0);
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return vec2<f32>(1e5, -1e5);
+    }
+    let sqrt_d = sqrt(disc);
+    let inv_2a = 0.5 / a;
+    return vec2<f32>((-b - sqrt_d) * inv_2a, (-b + sqrt_d) * inv_2a);
+}
+
 // Converts a 3D world-space point `p` inside `[-0.5, 0.5]^3` (where `+Y` is UP)
 // to normalized 3D texture coordinates `uvw in [0, 1]^3` (where `v = 0` is TOP, `v = 1` is BOTTOM).
 fn world_to_uvw(p: vec3<f32>) -> vec3<f32> {
@@ -136,7 +154,7 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
 
     let t_start = max(slab_hit.x, max(t_bounds.x, 0.0));
     let t_end = min(slab_hit.y, t_bounds.y);
-    let num_steps = 56;
+    let num_steps = 16;
     let dt_step = (t_end - t_start) / f32(num_steps);
 
     var accum_col = vec3<f32>(0.0);
@@ -144,6 +162,7 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
     var hit_surface = false;
     var surface_spec = vec3<f32>(0.0);
     var surface_sim_uv = vec2<f32>(-1.0);
+    var cached_water_h = RIVER_SURFACE_Y;
 
     for (var i = 0; i < num_steps; i = i + 1) {
         let t = t_start + (f32(i) + 0.5) * dt_step;
@@ -170,13 +189,17 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
             break;
         }
 
-        // 2. Check air-water free surface wave intersection (`pos.y <= water_h`)
-        let water_h = eval_water_surface_height(uvw.x, uvw.z);
-        if pos.y <= water_h {
+        // 2. Check air-water free surface wave intersection (`pos.y <= water_h`).
+        //    Only evaluate `eval_water_surface_height` when near/entering the surface (`!hit_surface`),
+        //    avoiding 15 redundant pressure/curl lookups per pixel!
+        if !hit_surface && pos.y <= RIVER_SURFACE_Y + 0.035 {
+            cached_water_h = eval_water_surface_height(uvw.x, uvw.z);
+        }
+        if hit_surface || pos.y <= cached_water_h {
             if !hit_surface {
                 hit_surface = true;
                 surface_sim_uv = vec2<f32>(uvw.x, uvw.z);
-                let eps = 0.012;
+                let eps = 0.014;
                 let hx1 = eval_water_surface_height(clamp(uvw.x + eps, 0.0, 1.0), uvw.z);
                 let hx0 = eval_water_surface_height(clamp(uvw.x - eps, 0.0, 1.0), uvw.z);
                 let hz1 = eval_water_surface_height(uvw.x, clamp(uvw.z + eps, 0.0, 1.0));
@@ -192,12 +215,12 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
                 surface_spec = sky_refl * (fresnel * 0.65) + vec3<f32>(1.0, 0.97, 0.90) * sun_glint;
             }
 
-            // Sample 3D dye & whitewater surface foam (`dye.a`) inside the shallow water column (`RIVER_DEPTH = 0.16`)
-            let sample_uvw = vec3<f32>(uvw.x, uvw.z, clamp((water_h - pos.y) / RIVER_DEPTH, 0.0, 1.0));
+            // Sample 3D/2.5D dye & whitewater surface foam (`dye.a`) inside the shallow water column
+            let sample_uvw = vec3<f32>(uvw.x, uvw.z, clamp((cached_water_h - pos.y) / RIVER_DEPTH, 0.0, 1.0));
             let dye = trilerp(dye_tex, sample_uvw, d_dims);
 
-            if water_h - pos.y < 0.035 && dye.a > 0.02 {
-                let foam_density = dye.a * smoothstep(0.035, 0.0, water_h - pos.y) * 28.0;
+            if cached_water_h - pos.y < 0.035 && dye.a > 0.02 {
+                let foam_density = dye.a * smoothstep(0.035, 0.0, cached_water_h - pos.y) * 28.0;
                 let a_step = 1.0 - exp(-foam_density * dt_step);
                 accum_col += transmittance * a_step * vec3<f32>(0.95, 0.98, 1.0);
                 transmittance *= 1.0 - a_step;
@@ -270,7 +293,7 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
     let bg = sample_env_sky(rd) * 0.45;
     let box_min = vec3<f32>(-0.48, -0.48, -0.48);
     let box_max = vec3<f32>(0.48, 0.48, 0.48);
-    let t_hit = intersect_aabb(ro, rd, box_min, box_max);
+    var t_hit = intersect_aabb(ro, rd, box_min, box_max);
 
     if t_hit.x >= t_hit.y || t_hit.y <= 0.0 {
         return bg;
@@ -280,11 +303,24 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
         return render_3d_water_pool(ro, rd, t_hit);
     }
 
+    // For cylindrical vessels (`MilkCoffee` mug `r = 0.42`, `Guinness` pint `r = 0.31`),
+    // intersect the bounding cylinder first so exterior rays exit in O(1) (0 raymarch steps!)
+    // and interior rays only march across the cylinder chord in 28 steps!
+    if params.scenario_mode == 0u || params.scenario_mode == 2u {
+        let cyl_r = select(0.42, 0.31, params.scenario_mode == 2u);
+        let cyl_hit = intersect_cylinder_xz(ro, rd, cyl_r);
+        let y_box = intersect_aabb(ro, rd, vec3<f32>(-cyl_r, -0.44, -cyl_r), vec3<f32>(cyl_r, 0.44, cyl_r));
+        t_hit = vec2<f32>(max(cyl_hit.x, y_box.x), min(cyl_hit.y, y_box.y));
+        if t_hit.x >= t_hit.y || t_hit.y <= 0.0 {
+            return bg;
+        }
+    }
+
     let s_dims = sim_dims();
     let d_dims = dye_dims();
     let t_start = max(t_hit.x, 0.0);
     let t_end = t_hit.y;
-    let num_steps = 56;
+    let num_steps = 28;
     let dt_step = (t_end - t_start) / f32(num_steps);
 
     var accum_col = vec3<f32>(0.0);

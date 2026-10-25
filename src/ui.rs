@@ -39,13 +39,26 @@ impl AppState {
     /// remaining window space, and draws the 2D screen-space brush cursor ring.
     pub fn build_ui(&mut self, ctx: &egui::Context) -> UiActions {
         let mut actions = UiActions::default();
+        let dt_ms = ctx.input(|i| i.unstable_dt) * 1000.0;
+        if dt_ms > 0.1 && dt_ms < 500.0 {
+            self.frame_time_ms = self.frame_time_ms * 0.90 + dt_ms * 0.10;
+        }
 
         egui::SidePanel::left("controls_panel")
             .default_width(SIDE_PANEL_WIDTH)
             .resizable(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("fluid-rs");
+                    ui.horizontal(|ui| {
+                        ui.heading("fluid-rs");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let fps = (1000.0 / self.frame_time_ms.max(0.1)).min(999.0);
+                            ui.small(format!("{fps:.0} FPS ({:.1} ms)", self.frame_time_ms))
+                                .on_hover_text(
+                                    "Exponentially smoothed frame rate and frame time (milliseconds per frame).",
+                                );
+                        });
+                    });
                     ui.small("Interactive 3D & 2D Eulerian Fluid Simulator");
 
                     ui.horizontal(|ui| {
@@ -577,18 +590,38 @@ impl AppState {
             )
             .on_hover_text("Simulation timestep Δt in seconds per frame.");
 
-            if !self.is_3d_mode {
+            if self.solver.velocity.depth > 1 {
+                ui.horizontal(|ui| {
+                    ui.label("3D Dye Grid:")
+                        .on_hover_text(
+                            "Resolution of the 3D volumetric dye/bubble texture (64³ = 262k voxels for 60+ FPS; 128³ = 2.1M voxels for ultra detail).",
+                        );
+                    let current_dye = self.solver.dye.width;
+                    for res in [64u32, 96, 128] {
+                        if ui
+                            .selectable_label(current_dye == res, format!("{res}³"))
+                            .on_hover_text(format!(
+                                "Switch 3D dye volume resolution to {res}×{res}×{res}."
+                            ))
+                            .clicked()
+                            && current_dye != res
+                        {
+                            actions.requested_dye_res = Some(res);
+                        }
+                    }
+                });
+            } else {
                 ui.horizontal(|ui| {
                     ui.label("Dye Grid:")
                         .on_hover_text(
-                            "Decoupled resolution of the 2D visual dye texture (physics runs at 512×512).",
+                            "Decoupled resolution of the 2D/2.5D visual dye texture.",
                         );
                     let current_dye = self.solver.dye.width;
                     for res in [512u32, 1024, 2048] {
                         if ui
                             .selectable_label(current_dye == res, format!("{res}²"))
                             .on_hover_text(format!(
-                                "Switch 2D dye texture resolution to {res}×{res}."
+                                "Switch dye texture resolution to {res}×{res}."
                             ))
                             .clicked()
                             && current_dye != res

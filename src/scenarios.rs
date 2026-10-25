@@ -4,7 +4,7 @@
 //! and initial solid obstacle masks uploaded to the GPU.
 
 use crate::ping_pong::PingPongTexture;
-use crate::uniforms::{DisplayMode, SimParams};
+use crate::uniforms::{DisplayMode, FLAG_3D_VIEW, SimParams};
 
 /// Available simulation presets matching the visual targets in `DESIGN.md`, plus a blank
 /// sandbox mode for building custom scenes with walls, sources, and drains.
@@ -156,7 +156,7 @@ pub fn apply_scenario(
                 params.inflow_velocity,
                 p_head,
             );
-            if obstacles.depth > 1 {
+            if obstacles.depth > 1 || (params.use_f32_bilerp & FLAG_3D_VIEW) != 0 {
                 DisplayMode::Dye
             } else {
                 DisplayMode::RawDye
