@@ -25,16 +25,14 @@
 @group(0) @binding(4) var curl_in: texture_3d<f32>;
 @group(0) @binding(5) var obs_in: texture_3d<f32>;
 
-// Samples wave height $h$ (`wave_in.x`) at integer texel `c`, enforcing homogeneous Neumann
-// reflection ($\frac{\partial h}{\partial \mathbf{n}} = 0$, returning `h_center`) against solid
-// cylindrical rocks and walls so radiating ripples physically bounce off obstacles!
-fn sample_wave_h_reflective(c: vec2<i32>, dims: vec2<i32>, h_center: f32) -> f32 {
-    let clamped = clamp(c, vec2<i32>(0), dims - vec2<i32>(1));
-    let obs = textureLoad(obs_in, vec3<i32>(clamped, 0), 0);
+// Samples the wave state `(h, vh)` at normalized `uv` in `[0, 1]^2`, reflecting across solid obstacles.
+fn sample_wave_uv(uv: vec2<f32>, center_wave: vec2<f32>) -> vec2<f32> {
+    let clamped_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
+    let obs = trilerp(obs_in, vec3<f32>(clamped_uv, 0.5), sim_dims());
     if is_obstacle_solid(obs) {
-        return h_center;
+        return center_wave;
     }
-    return textureLoad(wave_in, vec3<i32>(clamped, 0), 0).x;
+    return trilerp(wave_in, vec3<f32>(clamped_uv, 0.5), vec3<f32>(params.sim_size, 1.0)).xy;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -55,66 +53,69 @@ fn step_waves(@builtin(global_invocation_id) id: vec3<u32>) {
     let uv = texel_to_uv(coords, params.inv_sim_size);
     let vel = textureLoad(vel_in, c3, 0).xy;
 
-    // 1. Semi-Lagrangian advection of $(h, v_h)$ along the river current (scaled by `0.35` so
-    //    upstream ripples can propagate against moderate currents and form stationary Kelvin bow wakes):
-    let prev_uv = clamp(uv - 0.35 * params.dt * vel * params.inv_sim_size, vec2<f32>(0.0), vec2<f32>(1.0));
-    let wave_adv = trilerp(wave_in, vec3<f32>(prev_uv, 0.5), vec3<f32>(params.sim_size, 1.0));
-    var h = wave_adv.x;
-    var vh = wave_adv.y;
+    // 1. Evaluate wave state and its 4 neighbors in the SAME gently-advected frame around `prev_uv`
+    //    using a 2-texel stencil radius (`dx, dy = 2.0 * inv_sim_size`).
+    //    Evaluating both `(h, vh)` and `laplacian` in the same frame with a 2-texel span + viscous
+    //    smoothing eliminates all 1-pixel Nyquist checkerboard oscillations!
+    let prev_uv = clamp(uv - 0.25 * params.dt * vel * params.inv_sim_size, vec2<f32>(0.002), vec2<f32>(0.998));
+    let w_c = trilerp(wave_in, vec3<f32>(prev_uv, 0.5), vec3<f32>(params.sim_size, 1.0)).xy;
 
-    // 2. 5-point discrete Laplacian $\nabla^2 h$ with reflective Neumann boundaries at solid rocks:
-    let h_c = textureLoad(wave_in, c3, 0).x;
-    let h_l = sample_wave_h_reflective(coords - vec2<i32>(1, 0), dims, h_c);
-    let h_r = sample_wave_h_reflective(coords + vec2<i32>(1, 0), dims, h_c);
-    let h_b = sample_wave_h_reflective(coords - vec2<i32>(0, 1), dims, h_c);
-    let h_t = sample_wave_h_reflective(coords + vec2<i32>(0, 1), dims, h_c);
-    let laplacian = (h_l + h_r + h_b + h_t) - 4.0 * h_c;
+    let dx = vec2<f32>(params.inv_sim_size.x * 2.0, 0.0);
+    let dy = vec2<f32>(0.0, params.inv_sim_size.y * 2.0);
+    let w_l = sample_wave_uv(prev_uv - dx, w_c);
+    let w_r = sample_wave_uv(prev_uv + dx, w_c);
+    let w_b = sample_wave_uv(prev_uv - dy, w_c);
+    let w_t = sample_wave_uv(prev_uv + dy, w_c);
 
-    // 3. Physical Wave Forcing Terms:
-    // (a) Bow-wave pileup where current stagnates against the upstream face of a cylindrical rock
-    //     ($\mathbf{u} \cdot \nabla(\text{obs.x}) > 0$) and wake trough behind the rock ($\mathbf{u} \cdot \nabla(\text{obs.x}) < 0$):
-    let obs_r = textureLoad(obs_in, vec3<i32>(min(coords.x + 2, dims.x - 1), coords.y, 0), 0).x;
-    let obs_l = textureLoad(obs_in, vec3<i32>(max(coords.x - 2, 0), coords.y, 0), 0).x;
-    let obs_t = textureLoad(obs_in, vec3<i32>(coords.x, min(coords.y + 2, dims.y - 1), 0), 0).x;
-    let obs_b = textureLoad(obs_in, vec3<i32>(coords.x, max(coords.y - 2, 0), 0), 0).x;
+    let w_avg = 0.25 * (w_l + w_r + w_b + w_t);
+    let laplacian_h = (w_l.x + w_r.x + w_b.x + w_t.x) - 4.0 * w_c.x;
+
+    // Viscous surface-tension smoothing (`mix` toward 4-neighbor average) damps high-frequency pixel noise:
+    var h = mix(w_c.x, w_avg.x, 0.22);
+    var vh = mix(w_c.y, w_avg.y, 0.18);
+
+    // 2. Smooth Physical Wave Forcing Terms:
+    // (a) Smooth bow-wave pileup ahead of cylindrical rocks and wake trough behind them:
+    let step_o = params.inv_sim_size * 3.0;
+    let obs_r = trilerp(obs_in, vec3<f32>(uv.x + step_o.x, uv.y, 0.5), sim_dims()).x;
+    let obs_l = trilerp(obs_in, vec3<f32>(uv.x - step_o.x, uv.y, 0.5), sim_dims()).x;
+    let obs_t = trilerp(obs_in, vec3<f32>(uv.x, uv.y + step_o.y, 0.5), sim_dims()).x;
+    let obs_b = trilerp(obs_in, vec3<f32>(uv.x, uv.y - step_o.y, 0.5), sim_dims()).x;
     let grad_obs = vec2<f32>(obs_r - obs_l, obs_t - obs_b);
-    let impact = dot(vel, grad_obs);
-    let bow_force = clamp(impact * 0.0018, -0.14, 0.20);
+    let bow_force = clamp(dot(vel, grad_obs) * 0.00045, -0.04, 0.055);
 
-    // (b) Turbulent vortex-street dimples & radiating eddy ripples:
-    //     Shedding von Kármán vortices (`curl_in.x`) depress the surface at vortex cores and excite waves.
-    let curl = textureLoad(curl_in, c3, 0).x;
-    let speed = length(vel);
-    let vortex_force = -clamp((abs(curl) - 0.35) * 0.0045, 0.0, 0.09) * smoothstep(20.0, 90.0, speed);
+    // (b) Smooth vortex-wake ripple forcing (using 4-neighbor averaged curl to avoid single-pixel noise):
+    let curl_c = textureLoad(curl_in, c3, 0).x;
+    let curl_r = textureLoad(curl_in, vec3<i32>(min(coords.x + 2, dims.x - 1), coords.y, 0), 0).x;
+    let curl_l = textureLoad(curl_in, vec3<i32>(max(coords.x - 2, 0), coords.y, 0), 0).x;
+    let curl_smooth = 0.5 * curl_c + 0.25 * (curl_r + curl_l);
+    let wake_force = clamp(curl_smooth * 0.0012, -0.025, 0.025) * smoothstep(25.0, 95.0, length(vel));
 
-    // (c) Interactive Mouse Splash Impulse:
-    //     Clicking or dragging with the Pour & Stir tool (`splat_active != 0 && obstacle_brush_mode == 0`)
-    //     pushes a localized depression/impulse into the water surface that radiates outward as concentric ripples!
+    // (c) Smooth Interactive Mouse Splash Impulse:
     var splash_force = 0.0;
     if params.splat_active != 0u && params.obstacle_brush_mode == 0u {
         let diff = uv - params.splat_pos;
-        let r = max(params.splat_radius * 0.65, 0.012);
+        let r = max(params.splat_radius * 0.85, 0.025);
         let r2 = dot(diff, diff) / (r * r);
         if r2 < 6.0 {
-            // Mexican-hat (Ricker wavelet) splash impulse $(1 - r^2) e^{-r^2/2}$ conserves total water volume!
-            let mouse_speed = clamp(length(params.splat_vel) * 0.004, 0.35, 1.8);
-            splash_force = -0.32 * mouse_speed * (1.0 - r2) * exp(-0.5 * r2);
+            let mouse_speed = clamp(length(params.splat_vel) * 0.003, 0.30, 1.2);
+            splash_force = -0.14 * mouse_speed * (1.0 - r2) * exp(-0.5 * r2);
         }
     }
 
-    // 4. Symplectic Euler time integration of $(v_h, h)$:
-    //    Wave speed squared `c_sq = 18.0` (CFL-stable for `dt = 1/60`), plus gentle gravity restoring force `-3.5 * h`.
-    let c_sq = 18.0;
-    vh += params.dt * (c_sq * laplacian * 60.0 - 3.5 * h + bow_force + vortex_force + splash_force);
+    // 3. Strictly CFL-stable Symplectic Euler time integration (`c_eff * dt << 0.5` stability limit):
+    let dt_clamped = min(params.dt, 0.02);
+    vh += dt_clamped * (95.0 * laplacian_h - 3.5 * h + bow_force + wake_force + splash_force);
 
-    // Non-reflecting sponge layer near the open left/right river boundaries so outgoing ripples don't bounce back:
-    let edge_sponge = smoothstep(0.01, 0.08, uv.x) * (1.0 - smoothstep(0.92, 0.99, uv.x))
-        * smoothstep(0.01, 0.05, uv.y) * (1.0 - smoothstep(0.95, 0.99, uv.y));
-    vh *= 0.985 * mix(0.82, 1.0, edge_sponge);
-    h = clamp((h + params.dt * vh) * mix(0.85, 0.996, edge_sponge), -0.032, 0.035);
+    // Non-reflecting sponge layer near the open left/right/top/bottom boundaries:
+    let edge_sponge = smoothstep(0.02, 0.10, uv.x) * (1.0 - smoothstep(0.90, 0.98, uv.x))
+        * smoothstep(0.02, 0.08, uv.y) * (1.0 - smoothstep(0.92, 0.98, uv.y));
+    vh *= 0.975 * mix(0.80, 1.0, edge_sponge);
+    h = clamp((h + dt_clamped * vh) * mix(0.85, 0.992, edge_sponge), -0.020, 0.022);
 
-    // Store $(h, v_h, \partial_x h, \partial_z h)$ so the 3D renderer can fetch height & slope in 1 sample!
-    let dh_dx = (h_r - h_l) * 0.5 * params.sim_size.x;
-    let dh_dz = (h_t - h_b) * 0.5 * params.sim_size.y;
+    // Clamp pre-filtered surface slope `(dh_dx, dh_dz)` to realistic gravity-wave slopes `[-0.22, 0.22]`
+    // so Snell's Law refraction never hits total internal reflection or pixel noise!
+    let dh_dx = clamp((w_r.x - w_l.x) * 14.0, -0.22, 0.22);
+    let dh_dz = clamp((w_t.x - w_b.x) * 14.0, -0.22, 0.22);
     textureStore(wave_out, c3, vec4<f32>(h, vh, dh_dx, dh_dz));
 }

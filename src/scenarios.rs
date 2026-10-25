@@ -110,6 +110,7 @@ pub fn apply_scenario(
             params.foam_yield_viscosity = 0.0;
             params.bubble_slip_velocity = 0.0;
             params.hindered_settling_exp = 2.0;
+            params.particle_count = 0;
             if obstacles.depth > 1 {
                 upload_3d_coffee_mug(obstacles, queue);
             } else {
@@ -130,6 +131,7 @@ pub fn apply_scenario(
             params.foam_yield_viscosity = 0.0;
             params.bubble_slip_velocity = 0.0;
             params.hindered_settling_exp = 2.0;
+            params.particle_count = 0;
 
             let rocks = [
                 CircularRock {
@@ -176,6 +178,7 @@ pub fn apply_scenario(
             params.foam_yield_viscosity = 0.85;
             params.bubble_slip_velocity = 0.085;
             params.hindered_settling_exp = 2.2;
+            params.particle_count = 32_768;
 
             upload_guinness_pint_glass_and_initial_state(velocity, dye, obstacles, queue);
             DisplayMode::Guinness
@@ -193,6 +196,7 @@ pub fn apply_scenario(
             params.foam_yield_viscosity = 0.0;
             params.bubble_slip_velocity = 0.0;
             params.hindered_settling_exp = 2.0;
+            params.particle_count = 0;
             obstacles.clear(queue, 16);
             DisplayMode::RawDye
         }
