@@ -100,11 +100,37 @@ fn obstacle_boundary_dye(tex: texture_2d<f32>, uv: vec2<f32>, coords: vec2<i32>)
 //   Follows curved vortex streamlines and boulder boundaries without 1st-order centrifugal drift.
 // - **1st-Order Euler (`params.enable_rk2 == 0u`)**:
 //   $$\mathbf{x}_{\text{end}} = \mathbf{x} + \Delta t\,\mathbf{u}(\mathbf{x})$$
-fn trace_streamline(uv: vec2<f32>, dt_signed: f32) -> vec2<f32> {
-    let v1 = bilerp(vel_in, uv, params.sim_size).xy;
+// Traces a particle trajectory for the dispersed/dye phase from `uv` over signed timestep `dt_signed`.
+// When `params.bubble_slip_velocity > 0.0`:
+// - Dispersed bubbles move with the liquid velocity PLUS their hindered upward slip velocity.
+// - Once bubbles jam above the close-packing foam threshold ($\phi > 0.42$), the foam cap floats
+//   at the top of the container (`foam_mobility -> 0`) so the liquid turning downward along the
+//   container walls flows *underneath* the growing foam head instead of sweeping the foam away!
+fn trace_dye_streamline(uv: vec2<f32>, dt_signed: f32) -> vec2<f32> {
+    let dye_here = bilerp(source_in, uv, params.dye_size);
+    let phi = max(dye_here.a, dye_here.r);
+    var foam_mobility = 1.0;
+    var slip_vel = vec2<f32>(0.0);
+
+    if params.bubble_slip_velocity > 0.0 {
+        foam_mobility = 1.0 - smoothstep(0.38, 0.62, phi);
+        let hindered = pow(max(1.0 - clamp(dye_here.a, 0.0, 1.0), 0.0), max(params.hindered_settling_exp, 1.0));
+        // Convert `bubble_slip_velocity` to simulation-grid texels/sec for upward slip (-Y).
+        slip_vel = vec2<f32>(0.0, -params.bubble_slip_velocity * 220.0 * hindered * foam_mobility);
+    }
+
+    var v1 = bilerp(vel_in, uv, params.sim_size).xy * foam_mobility + slip_vel;
+    // Floating foam (`phi > 0.38`) cannot be pulled downward (`v.y > 0`) into the bulk liquid.
+    if params.bubble_slip_velocity > 0.0 && phi > 0.38 {
+        v1.y = min(v1.y, 0.0);
+    }
+
     if params.enable_rk2 != 0u {
         let mid_uv = uv + 0.5 * dt_signed * v1 * params.inv_sim_size;
-        let v_mid = bilerp(vel_in, mid_uv, params.sim_size).xy;
+        var v_mid = bilerp(vel_in, mid_uv, params.sim_size).xy * foam_mobility + slip_vel;
+        if params.bubble_slip_velocity > 0.0 && phi > 0.38 {
+            v_mid.y = min(v_mid.y, 0.0);
+        }
         return uv + dt_signed * v_mid * params.inv_sim_size;
     }
     return uv + dt_signed * v1 * params.inv_sim_size;
@@ -126,7 +152,13 @@ fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let uv = texel_to_uv(coords, params.inv_sim_size);
-    let prev_uv = trace_streamline(uv, -params.dt);
+    let v1 = bilerp(vel_in, uv, params.sim_size).xy;
+    var prev_uv = uv - params.dt * v1 * params.inv_sim_size;
+    if params.enable_rk2 != 0u {
+        let mid_uv = uv - 0.5 * params.dt * v1 * params.inv_sim_size;
+        let v_mid = bilerp(vel_in, mid_uv, params.sim_size).xy;
+        prev_uv = uv - params.dt * v_mid * params.inv_sim_size;
+    }
     let advected = bilerp(source_in, prev_uv, params.sim_size).xy;
 
     // Evaluate the 5-point discrete velocity Laplacian ($\nabla^2 \mathbf{u}$) for Newtonian
@@ -185,7 +217,25 @@ fn advect_dye_predictor(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let prev_uv = push_uv_outside_obstacle(trace_streamline(uv, -params.dt));
+    let raw_prev_uv = trace_dye_streamline(uv, -params.dt);
+    // In two-phase drift-flux mode (`bubble_slip_velocity > 0`), do NOT push `prev_uv` inward from
+    // slanted glass walls or ceilings: when a backward bubble trace originates inside a solid
+    // wall/floor (`obs.x > 0.35`), zero bubbles emerge from solid glass (`wall_mask = 0`), which
+    // is the exact physical boundary condition of the Boycott effect!
+    if params.bubble_slip_velocity > 0.0 {
+        let obs_origin = bilerp(obs_in, raw_prev_uv, params.sim_size).x;
+        let wall_mask = 1.0 - smoothstep(0.25, 0.55, obs_origin);
+        let current_here = textureLoad(source_in, coords, 0);
+        var advected = bilerp(source_in, raw_prev_uv, params.dye_size);
+        advected.a *= wall_mask;
+        // Preserve already-jammed floating foam (`current_here.r`) against downward wall washout.
+        advected.r = max(advected.r, current_here.r * 0.998);
+        advected.a = max(advected.a, current_here.r * 0.85);
+        textureStore(field_out, coords, advected);
+        return;
+    }
+
+    let prev_uv = push_uv_outside_obstacle(raw_prev_uv);
     let advected = bilerp(source_in, prev_uv, params.dye_size);
     textureStore(field_out, coords, advected);
 }
@@ -210,19 +260,33 @@ fn advect_dye(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let prev_uv = push_uv_outside_obstacle(trace_streamline(uv, -params.dt));
-    let advected = bilerp(source_in, prev_uv, params.dye_size);
+    let raw_prev_uv = trace_dye_streamline(uv, -params.dt);
+    let prev_uv = select(
+        push_uv_outside_obstacle(raw_prev_uv),
+        raw_prev_uv,
+        params.bubble_slip_velocity > 0.0,
+    );
+    var advected = bilerp(source_in, prev_uv, params.dye_size);
+    if params.bubble_slip_velocity > 0.0 {
+        let obs_origin = bilerp(obs_in, raw_prev_uv, params.sim_size).x;
+        advected.a *= 1.0 - smoothstep(0.25, 0.55, obs_origin);
+    }
 
     let dx = vec2<f32>(params.inv_dye_size.x, 0.0);
     let dy = vec2<f32>(0.0, params.inv_dye_size.y);
     let neighbor_avg = 0.25 * (
-        bilerp(source_in, push_uv_outside_obstacle(prev_uv - dx), params.dye_size) +
-        bilerp(source_in, push_uv_outside_obstacle(prev_uv + dx), params.dye_size) +
-        bilerp(source_in, push_uv_outside_obstacle(prev_uv - dy), params.dye_size) +
-        bilerp(source_in, push_uv_outside_obstacle(prev_uv + dy), params.dye_size)
+        bilerp(source_in, prev_uv - dx, params.dye_size) +
+        bilerp(source_in, prev_uv + dx, params.dye_size) +
+        bilerp(source_in, prev_uv - dy, params.dye_size) +
+        bilerp(source_in, prev_uv + dy, params.dye_size)
     );
     let kappa = clamp(params.dye_diffusion, 0.0, 0.5);
-    let diffused = mix(advected, neighbor_avg, kappa) * params.dye_dissipation;
+    var diffused = mix(advected, neighbor_avg, kappa) * params.dye_dissipation;
+    if params.bubble_slip_velocity > 0.0 {
+        let current_here = textureLoad(source_in, coords, 0);
+        diffused.r = max(diffused.r, current_here.r * 0.998);
+        diffused.a = max(diffused.a, current_here.r * 0.85);
+    }
 
     textureStore(field_out, coords, diffused);
 }
@@ -248,8 +312,18 @@ fn maccormack_dye(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let prev_uv = push_uv_outside_obstacle(trace_streamline(uv, -params.dt));
-    let next_uv = push_uv_outside_obstacle(trace_streamline(uv, params.dt));
+    let raw_prev_uv = trace_dye_streamline(uv, -params.dt);
+    let raw_next_uv = trace_dye_streamline(uv, params.dt);
+    let prev_uv = select(
+        push_uv_outside_obstacle(raw_prev_uv),
+        raw_prev_uv,
+        params.bubble_slip_velocity > 0.0,
+    );
+    let next_uv = select(
+        push_uv_outside_obstacle(raw_next_uv),
+        raw_next_uv,
+        params.bubble_slip_velocity > 0.0,
+    );
 
     let phi_n = textureLoad(source_in, coords, 0);
     let phi_hat_n1 = textureLoad(phi_hat_in, coords, 0);
@@ -257,7 +331,11 @@ fn maccormack_dye(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // 2nd-order MacCormack error correction clamped to the 4 source texels around `prev_uv`.
     let corrected = phi_hat_n1 + 0.45 * (phi_n - phi_hat_n);
-    let clamped = clamp_to_local_extrema(source_in, prev_uv, params.dye_size, corrected);
+    var clamped = clamp_to_local_extrema(source_in, prev_uv, params.dye_size, corrected);
+    if params.bubble_slip_velocity > 0.0 {
+        let obs_origin = bilerp(obs_in, raw_prev_uv, params.sim_size).x;
+        clamped.a *= 1.0 - smoothstep(0.25, 0.55, obs_origin);
+    }
 
     // Apply mass-conserving 5-point Laplacian diffusion ($\phi + \frac{\kappa}{4}(\sum \phi_{\text{nb}} - 4\phi)$)
     // on `phi_hat_in`.
@@ -268,7 +346,11 @@ fn maccormack_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     let neighbor_avg = 0.25 * (l + r + b + t);
 
     let kappa = clamp(params.dye_diffusion, 0.0, 0.5);
-    let diffused = mix(clamped, neighbor_avg, kappa) * params.dye_dissipation;
+    var diffused = mix(clamped, neighbor_avg, kappa) * params.dye_dissipation;
+    if params.bubble_slip_velocity > 0.0 {
+        diffused.r = max(diffused.r, phi_n.r * 0.998);
+        diffused.a = max(diffused.a, phi_n.r * 0.85);
+    }
 
     textureStore(field_out, coords, diffused);
 }
@@ -316,58 +398,78 @@ fn drift_flux_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     let cfl = clamp(params.dt * params.bubble_slip_velocity * params.dye_size.y * 0.5, 0.0, 0.35);
 
     // 1. Vertical Upwind Richardson-Zaki Fluxes ($F_{\text{bot}} - F_{\text{top}}$)
+    //    Look 2 dye texels upward (`coords - (0, 2)`) for ceiling obstacle detection so the
+    //    foam shock forms cleanly inside the visible fluid region just below the anti-aliased ceiling!
     var flux_out_top = 0.0;
     if coords.y > 0 {
         let c_up = coords - vec2<i32>(0, 1);
-        let uv_up = texel_to_uv(c_up, params.inv_dye_size);
-        if !is_obstacle_solid(bilerp(obs_in, uv_up, params.sim_size)) {
-            let phi_up = clamp(textureLoad(source_in, c_up, 0).a, 0.0, 1.0);
-            flux_out_top = cfl * phi_c * pow(max(1.0 - phi_up, 0.0), n_exp);
-        }
+        let c_up_ceil = clamp_coords(coords - vec2<i32>(0, 3), params.dye_size);
+        let uv_up_ceil = texel_to_uv(c_up_ceil, params.inv_dye_size);
+        let obs_ceil = bilerp(obs_in, uv_up_ceil, params.sim_size).x;
+        let ceil_open = 1.0 - smoothstep(0.15, 0.48, obs_ceil);
+
+        let up_tex = textureLoad(source_in, c_up, 0);
+        let phi_up = clamp(max(up_tex.a, up_tex.r), 0.0, 1.0);
+        flux_out_top = cfl * phi_c * pow(max(1.0 - phi_up, 0.0), n_exp) * ceil_open;
     }
 
     var flux_in_bot = 0.0;
     if coords.y < dims.y - 1 {
         let c_dn = coords + vec2<i32>(0, 1);
         let uv_dn = texel_to_uv(c_dn, params.inv_dye_size);
-        if !is_obstacle_solid(bilerp(obs_in, uv_dn, params.sim_size)) {
-            let phi_dn = clamp(textureLoad(source_in, c_dn, 0).a, 0.0, 1.0);
-            flux_in_bot = cfl * phi_dn * pow(max(1.0 - phi_c, 0.0), n_exp);
-        }
+        let obs_dn = bilerp(obs_in, uv_dn, params.sim_size).x;
+        let floor_open = 1.0 - smoothstep(0.15, 0.48, obs_dn);
+
+        let phi_dn = clamp(textureLoad(source_in, c_dn, 0).a, 0.0, 1.0);
+        flux_in_bot = cfl * phi_dn * pow(max(1.0 - max(phi_c, center_dye.r), 0.0), n_exp) * floor_open;
     }
 
-    // 2. Conservative Horizontal Boussinesq Foam-Leveling Flux ($F_{\text{left}} - F_{\text{right}}$):
-    //    When bubbles pack into a buoyant foam layer ($\phi > 0.50$), gravity spreads the foam
-    //    horizontally so the foam-liquid interface levels flat across the container while
-    //    conserving 100% of bubble mass!
+    // 2. Multi-scale upward shock accretion when blocked from above (`ceil_blocked` or `foam_above`):
+    //    When rising bubbles in the liquid plume below (`coords + (0, 6)`) arrive against a cell
+    //    whose upper neighbor is either a solid ceiling OR already-jammed foam (`phi_up > 0.52`),
+    //    the hindered-settling shock front captures the arriving plume flux into `foam_dryness` (`.r`),
+    //    propagating the creamy foam head steadily downward!
+    let c_up2 = clamp_coords(coords - vec2<i32>(0, 2), params.dye_size);
+    let c_up4 = clamp_coords(coords - vec2<i32>(0, 4), params.dye_size);
+    let c_dn8 = clamp_coords(coords + vec2<i32>(0, 8), params.dye_size);
+    let obs_above = bilerp(obs_in, texel_to_uv(c_up4, params.inv_dye_size), params.sim_size).x;
+    let foam_above = max(textureLoad(source_in, c_up2, 0).r, smoothstep(0.18, 0.48, obs_above));
+    let plume_below = textureLoad(source_in, c_dn8, 0).a;
+
+    // 3. Conservative Horizontal Boussinesq Foam-Leveling Flux ($F_{\text{left}} - F_{\text{right}}$):
     var horiz_flux_net = 0.0;
-    if coords.x > 0 {
-        let c_l = coords - vec2<i32>(1, 0);
-        let uv_l = texel_to_uv(c_l, params.inv_dye_size);
-        if !is_obstacle_solid(bilerp(obs_in, uv_l, params.sim_size)) {
-            let phi_l = clamp(textureLoad(source_in, c_l, 0).a, 0.0, 1.0);
-            let mob_l = smoothstep(0.45, 0.75, max(phi_l, phi_c));
-            horiz_flux_net += 0.18 * mob_l * (phi_l - phi_c);
-        }
-    }
-    if coords.x < dims.x - 1 {
-        let c_r = coords + vec2<i32>(1, 0);
-        let uv_r = texel_to_uv(c_r, params.inv_dye_size);
-        if !is_obstacle_solid(bilerp(obs_in, uv_r, params.sim_size)) {
-            let phi_r = clamp(textureLoad(source_in, c_r, 0).a, 0.0, 1.0);
-            let mob_r = smoothstep(0.45, 0.75, max(phi_r, phi_c));
-            horiz_flux_net += 0.18 * mob_r * (phi_r - phi_c);
-        }
+    var foam_horiz_avg = center_dye.r;
+    if coords.x > 0 && coords.x < dims.x - 1 {
+        let c_l = clamp_coords(coords - vec2<i32>(2, 0), params.dye_size);
+        let c_r = clamp_coords(coords + vec2<i32>(2, 0), params.dye_size);
+        let d_l = textureLoad(source_in, c_l, 0);
+        let d_r = textureLoad(source_in, c_r, 0);
+        let obs_l = bilerp(obs_in, texel_to_uv(c_l, params.inv_dye_size), params.sim_size).x;
+        let obs_r = bilerp(obs_in, texel_to_uv(c_r, params.inv_dye_size), params.sim_size).x;
+
+        let r_l = select(d_l.r, center_dye.r, obs_l > 0.35);
+        let r_r = select(d_r.r, center_dye.r, obs_r > 0.35);
+        foam_horiz_avg = 0.5 * (r_l + r_r);
+
+        let mob = smoothstep(0.42, 0.72, max(center_dye.r, phi_c));
+        let phi_l = select(d_l.a, phi_c, obs_l > 0.35);
+        let phi_r = select(d_r.a, phi_c, obs_r > 0.35);
+        horiz_flux_net = 0.22 * mob * (0.5 * (phi_l + phi_r) - phi_c);
     }
 
-    let phi_new = clamp(phi_c + (flux_in_bot - flux_out_top) + horiz_flux_net, 0.0, 1.0);
+    var phi_new = clamp(phi_c + (flux_in_bot - flux_out_top) + horiz_flux_net, 0.0, 1.0);
 
-    // 3. Stevenson Capillary Foam Drainage (`center_dye.r` tracks dry foam maturity $\in [0, 1]$):
-    //    Where $\phi$ packs above the close-packing threshold ($\phi > 0.58$), interstitial dark
-    //    liquid drains downward out of the Plateau borders so the foam cap matures into bright
-    //    creamy ivory (`dye.r -> 1.0`).
-    let target_dryness = smoothstep(0.56, 0.80, phi_new);
-    let foam_dryness = mix(center_dye.r, target_dryness, 0.12);
+    // Shock packing & Stevenson Capillary Foam Drainage:
+    // If the cell above is jammed foam (or ceiling) AND bubbles are arriving from below,
+    // pack the arriving bubbles into `foam_dryness` (`dye.r`) while consuming `phi_new` from the liquid!
+    var foam_dryness = center_dye.r;
+    if foam_above > 0.50 && (phi_new > 0.04 || plume_below > 0.04) {
+        let shock_rate = cfl * 0.14 * smoothstep(0.48, 0.78, foam_above) * max(phi_new, plume_below);
+        foam_dryness = clamp(foam_dryness + shock_rate, 0.0, 1.0);
+        phi_new = max(phi_new - shock_rate * 0.5, foam_dryness * 0.85);
+    }
+    foam_dryness = max(foam_dryness, smoothstep(0.58, 0.82, phi_new));
+    foam_dryness = mix(foam_dryness, max(foam_dryness, foam_horiz_avg), 0.25);
 
     textureStore(field_out, coords, vec4<f32>(foam_dryness, center_dye.g, center_dye.b, phi_new));
 }

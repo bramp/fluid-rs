@@ -399,7 +399,7 @@ fn upload_guinness_pint_glass_and_initial_state(
                 // head grows downward from 0 thickness to ~20% of the glass height while the
                 // lower 80% of the glass clears to $\phi = 0$ and comes to complete rest!
                 let pour_turbulence =
-                    0.21 + 0.05 * (u * 37.0 + v * 29.0).sin() * (v * 53.0 - r_norm * 19.0).cos();
+                    0.42 + 0.08 * (u * 37.0 + v * 29.0).sin() * (v * 53.0 - r_norm * 19.0).cos();
                 let initial_phi = pour_turbulence * smoothstep(0.92, 0.88, v);
 
                 dye_pixels[(y * dye_w + x) as usize] = [0.0, 0.0, 0.0, initial_phi];

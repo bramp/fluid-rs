@@ -214,3 +214,18 @@ Every frame, `FluidSolver::step(&mut self, encoder: &mut wgpu::CommandEncoder)` 
 
 ### Milestone 10: Conservative Finite-Volume Flux & Richardson-Zaki Hindered Settling
 - Split two-phase bubble transport into incompressible liquid advection + a strictly mass-conserving 1D/2D Finite-Volume Godunov flux pass for the Kynch / Richardson-Zaki hindered-settling flux $J(\phi) = -v_0 \phi (1 - \phi)^n$, so both the downward-growing foam head shock ($\phi \to 1$) and the rising bottom clearing shock ($\phi \to 0$) emerge from a single conservation law.
+
+### Milestone 11: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`)
+- Allocate a 131k-particle GPU storage/vertex buffer advected via RK2 to resolve individual descending micro-bubbles and stream tracers.
+
+### Milestone 12: Spectral Ruby Absorption, Multi-Scale Subsurface Scattering & Dielectric Fresnel Optics
+- Wavelength-dependent Beer-Lambert extinction, two-scale subsurface scattering kernel, and Schlick dielectric Fresnel glass reflections.
+
+### Milestone 13: River Surface Bubbles, Whitewater Foam & Wake Air Entrainment
+- Entrain surface air bubbles in high-vorticity/high-shear boulder wakes ($|\omega| > \omega_{\text{crit}}$) that float along the river surface, coalesce into whitewater foam streaks, and pop over time.
+
+### Milestone 14: 2.5D Free-Surface Waves, Splashes, Interactive Sphere & Underwater Caustics (`webgpu-water` style)
+- Add a coupled 2D shallow-water / wave-equation heightfield $(h, v_z)$ over the Eulerian flow, droplet splash impulses, an interactive buoyant draggable sphere, and refracted ray-projected floor caustics (`dpdx`/`dpdy` area compression).
+
+### Milestone 15: 3D Volumetric Eulerian Solver (`texture_3d<f32>`) & Raymarched Container
+- Extend `PingPongTexture` to 3D `wgpu::TextureDimension::D3` (`128³`–`256³` voxel grids) with `@workgroup_size(4, 4, 4)` 3D compute shaders and a single-pass volumetric raymarcher.

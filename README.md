@@ -125,3 +125,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 - [x] **Milestone 10**: Conservative Finite-Volume Flux & Richardson-Zaki Hindered Settling ($J(\phi) = -v_0 \phi (1 - \phi)^n$)
 - [x] **Milestone 11**: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`)
 - [x] **Milestone 12**: Spectral Ruby Absorption, Multi-Scale Subsurface Scattering & Nested Dielectric Fresnel Optics
+- [ ] **Milestone 13**: River Surface Bubbles, Whitewater Foam & Wake Air Entrainment
+- [ ] **Milestone 14**: 2.5D Free-Surface Waves, Splashes, Interactive Floating Sphere & Underwater Caustics (`webgpu-water` style)
+- [ ] **Milestone 15**: 3D Volumetric Eulerian Grid (`texture_3d<f32>`) & Raymarched Container Mode
