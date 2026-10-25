@@ -199,7 +199,11 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
         if params.bubble_slip_velocity > 0.0 {
             dye.a = clamp(dye.a + weight * 0.45, 0.0, 1.0);
         } else {
-            dye = clamp(dye + params.splat_color * weight, vec4<f32>(0.0), vec4<f32>(4.0));
+            // In `RiverRocks` mode (`scenario_mode == 1`), mouse splashes also entrain a burst
+            // of whitewater surface bubbles (`dye.a`) at the splash impact!
+            let splash_foam = select(0.0, weight * 0.35, params.scenario_mode == 1u);
+            let added = vec4<f32>(params.splat_color.rgb * weight, splash_foam);
+            dye = clamp(dye + added, vec4<f32>(0.0), vec4<f32>(4.0, 4.0, 4.0, 1.0));
         }
     }
 

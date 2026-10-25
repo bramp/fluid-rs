@@ -10,6 +10,7 @@
 @group(0) @binding(4) var div_tex: texture_3d<f32>;
 @group(0) @binding(5) var curl_tex: texture_3d<f32>;
 @group(0) @binding(6) var obs_tex: texture_3d<f32>;
+@group(0) @binding(7) var waves_tex: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,

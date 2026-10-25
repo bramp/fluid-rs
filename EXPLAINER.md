@@ -280,9 +280,13 @@ When you pour steamed milk into dark espresso, the transition isn't a linear RGB
 All simulation textures (`velocity`, `dye`, `pressure`, `divergence`, `curl`, `obstacles`) are allocated as `wgpu::TextureDimension::D3` (`texture_3d<f32>`):
 - In **2D Classic Mode**, `depth = 1` (`512×512×1` physics / `1024×1024×1` dye).
 - In **3D Volumetric Mode**, `depth > 1` (`64×64×64` physics / `128×128×128` dye), so the exact same compute shaders solve the 3D Navier-Stokes equations (6-neighbor 3D Poisson SOR, 3D curl $\nabla \times \mathbf{u}$, 3D trilinear advection, and 3D axisymmetric vessels).
-- When `is_3d_mode()` is active, [`render.wgsl`](./src/shaders/render.wgsl) casts camera rays from an interactive 3D orbit camera (**Right-Drag** to orbit, **Scroll** to zoom) through the `[-0.5, 0.5]^3` bounding volume:
-  - **1. Milk in Coffee (3D Mug)** & **3. The Guinness Pour (3D Pint Glass)**: Evaluates front-to-back volumetric Beer-Lambert integration ($\Delta T = \exp(-\sigma \Delta s)$) with Schlick dielectric glass Fresnel reflections.
-  - **2. River with Rocks (`webgpu-water` 3D Pool)**: Intersects rays with a dynamic free-surface wave heightfield coupled to the hydrodynamic pressure and velocity wake fields, refracts rays (`refract(rd, n, 1.0 / 1.333)`) into the 3D water column, renders turbulent whitewater surface bubbles/foam (`dye.a`) entrained in boulder wakes, and projects directional sunlight caustics ($\propto 1 - \alpha \nabla^2 h$) onto the tiled riverbed floor!
+- When `is_3d_view()` is active, [`render_3d.wgsl`](./src/shaders/render_3d.wgsl) casts camera rays from an interactive 3D orbit camera (**Right-Drag** to orbit, **Scroll** to zoom) through the `[-0.48, 0.48]^3` bounding volume:
+  - **1. Milk in Coffee (3D Mug)** & **3. The Guinness Pour (3D Pint Glass)**: Intersects the bounding cylinder $x^2 + z^2 \le R^2$ in $O(1)$ and evaluates front-to-back volumetric Beer-Lambert integration ($\Delta T = \exp(-\sigma \Delta s)$) with Schlick dielectric glass Fresnel reflections.
+  - **2. River with Rocks (`waves.wgsl` + `render_3d.wgsl`)**:
+    - Evolves the free-surface heightfield $(h, v_h)$ using the **Advected 2D Shallow-Water Wave PDE** ([`src/shaders/waves.wgsl`](./src/shaders/waves.wgsl)):
+      $$\frac{D v_h}{D t} = c^2 \nabla^2 h - \gamma v_h - \kappa h + S_{\text{bow}}(\mathbf{u}, \text{obs}) + S_{\text{vortex}}(\boldsymbol{\omega}) + S_{\text{splash}}$$
+      with homogeneous Neumann reflection ($\frac{\partial h}{\partial \mathbf{n}} = 0$) at solid cylindrical rocks so radiating ripples and click splashes physically bounce off obstacles!
+    - Intersects rays with the 3D water slab (`y in [RIVER_BED_Y, water_h(x, z)]`) and 3D vertical cylindrical rocks (using 5-step bisection for smooth cylinder walls), refracts rays via Snell's Law (`refract(rd, n, 1.0 / 1.333)`), renders turbulent whitewater surface foam (`dye.a`), and projects directional sunlight caustics ($\propto 1 - \alpha \nabla^2 h$) onto the pebbled riverbed floor!
 
 ---
 

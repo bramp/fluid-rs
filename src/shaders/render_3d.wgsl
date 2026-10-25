@@ -180,35 +180,13 @@ fn intersect_river_cylinders(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f3
     return vec4<f32>(1e5, 0.0, 1.0, 0.0);
 }
 
-// Evaluates the physical free-surface water elevation at horizontal `(u, w)` in `[0, 1]^2`.
+// Evaluates the physical free-surface water elevation at horizontal `(u, w)` in `[0, 1]^2`
+// from the 2D Shallow-Water Wave PDE texture `waves_tex` (`waves.wgsl`).
 fn eval_water_surface_height(u: f32, w: f32) -> f32 {
-    let s_dims = sim_dims();
-    let eps = max(params.inv_sim_size.x * 1.5, 0.008);
-    let c0 = vec3<f32>(clamp(u, 0.0, 1.0), clamp(w, 0.0, 1.0), 0.5);
-    let cx1 = vec3<f32>(clamp(u + eps, 0.0, 1.0), clamp(w, 0.0, 1.0), 0.5);
-    let cx0 = vec3<f32>(clamp(u - eps, 0.0, 1.0), clamp(w, 0.0, 1.0), 0.5);
-    let cz1 = vec3<f32>(clamp(u, 0.0, 1.0), clamp(w + eps, 0.0, 1.0), 0.5);
-    let cz0 = vec3<f32>(clamp(u, 0.0, 1.0), clamp(w - eps, 0.0, 1.0), 0.5);
-
-    let p = 0.4 * trilerp(pressure_tex, c0, s_dims).x + 0.15 * (
-        trilerp(pressure_tex, cx1, s_dims).x +
-        trilerp(pressure_tex, cx0, s_dims).x +
-        trilerp(pressure_tex, cz1, s_dims).x +
-        trilerp(pressure_tex, cz0, s_dims).x
-    );
-
-    let drag = max(1.0 - params.velocity_dissipation, 0.002);
-    let p_head = drag * params.inflow_velocity * params.sim_size.x;
-    let p_background = p_head * (1.0 - u);
-    let boundary_taper = smoothstep(0.04, 0.14, u) * (1.0 - smoothstep(0.86, 0.96, u))
-        * smoothstep(0.02, 0.08, w) * (1.0 - smoothstep(0.92, 0.98, w));
-    let p_pert = (p - p_background) * boundary_taper;
-
-    let vort_mag = length(trilerp(curl_tex, c0, s_dims).xyz) * boundary_taper;
-
-    let bow_and_wake_h = clamp(p_pert * 0.00018, -0.012, 0.016);
-    let vortex_dimple = -clamp(vort_mag * 0.0008, 0.0, 0.009);
-    return RIVER_SURFACE_Y + bow_and_wake_h + vortex_dimple;
+    let wave_dims = vec3<f32>(params.sim_size, 1.0);
+    let sample_uvw = vec3<f32>(clamp(u, 0.0, 1.0), clamp(w, 0.0, 1.0), 0.5);
+    let wave_h = trilerp(waves_tex, sample_uvw, wave_dims).x;
+    return RIVER_SURFACE_Y + wave_h;
 }
 
 // Evaluates clean, subtle 3D boundary markers (Source = soft emerald tint, Drain = soft amber tint)

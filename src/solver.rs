@@ -150,8 +150,10 @@ pub struct FluidSolver {
     pub scratch_dye: GpuTexture,
     /// Double-buffered solid obstacle mask and boundary normals (`.r` = is_solid, `.gb` = 2D normal, `.a` = dome height).
     pub obstacles: PingPongTexture,
+    /// Double-buffered 2D shallow-water free-surface wave heightfield (`.r` = $h$, `.g` = $v_h$, `.ba` = $\nabla h$).
+    pub waves: PingPongTexture,
 
-    /// Number of Jacobi Poisson relaxations per frame (typically `30..=50`).
+    /// Number of Jacobi Poisson relaxations per frame (typically `20..=35`).
     pub jacobi_iterations: u32,
     /// When `true`, reuses the previous frame's pressure field as the initial guess for Jacobi
     /// iteration ("warm starting"), accelerating convergence for smoothly varying flows.
@@ -174,6 +176,8 @@ pub struct FluidSolver {
     pub enable_buoyancy: bool,
     /// Toggles Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) vs. standard synchronous Jacobi.
     pub enable_sor_pressure: bool,
+    /// Toggles the 2D Shallow-Water Free-Surface Wave PDE (`waves.wgsl`) for propagating ripples & splashes.
+    pub enable_surface_waves: bool,
 
     splat_bind_group_layout: wgpu::BindGroupLayout,
     paint_obstacles_pipeline: wgpu::ComputePipeline,
@@ -186,6 +190,7 @@ pub struct FluidSolver {
     advect_dye_pipeline: wgpu::ComputePipeline,
     maccormack_dye_pipeline: wgpu::ComputePipeline,
     drift_flux_dye_pipeline: wgpu::ComputePipeline,
+    waves_pipeline: wgpu::ComputePipeline,
 
     divergence_bind_group_layout: wgpu::BindGroupLayout,
     divergence_pipeline: wgpu::ComputePipeline,
@@ -266,6 +271,7 @@ impl FluidSolver {
             tex_format,
             "obstacles",
         );
+        let waves = PingPongTexture::new(device, sim_width, sim_height, 1, tex_format, "waves");
 
         // --- 1. Splat & Boundary Painting Compute Pipelines (`splat.wgsl`) ---
         let splat_shader =
@@ -369,6 +375,15 @@ impl FluidSolver {
             &drift_flux_shader,
             "drift_flux_dye_pipeline",
             "drift_flux_dye",
+        );
+        let waves_shader =
+            create_shader_with_common(device, "waves_shader", include_str!("shaders/waves.wgsl"));
+        let waves_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &waves_shader,
+            "waves_pipeline",
+            "step_waves",
         );
 
         // --- 3. Velocity Divergence Pipeline (`divergence.wgsl`) ---
@@ -485,6 +500,7 @@ impl FluidSolver {
                     bgl_texture_3d_entry(4, wgpu::ShaderStages::FRAGMENT), // div_tex
                     bgl_texture_3d_entry(5, wgpu::ShaderStages::FRAGMENT), // curl_tex
                     bgl_texture_3d_entry(6, wgpu::ShaderStages::FRAGMENT), // obs_tex
+                    bgl_texture_3d_entry(7, wgpu::ShaderStages::FRAGMENT), // waves_tex
                 ],
             });
 
@@ -639,6 +655,7 @@ impl FluidSolver {
             curl,
             scratch_dye,
             obstacles,
+            waves,
             jacobi_iterations: 35,
             warm_start_pressure: true,
             enable_vorticity_confinement: true,
@@ -649,6 +666,7 @@ impl FluidSolver {
             enable_obstacles: true,
             enable_buoyancy: true,
             enable_sor_pressure: true,
+            enable_surface_waves: true,
             splat_bind_group_layout,
             paint_obstacles_pipeline,
             splat_vel_pipeline,
@@ -659,6 +677,7 @@ impl FluidSolver {
             advect_dye_pipeline,
             maccormack_dye_pipeline,
             drift_flux_dye_pipeline,
+            waves_pipeline,
             divergence_bind_group_layout,
             divergence_pipeline,
             pressure_project_bind_group_layout,
@@ -688,6 +707,7 @@ impl FluidSolver {
         self.divergence.clear(queue, 16);
         self.curl.clear(queue, 16);
         self.scratch_dye.clear(queue, 16);
+        self.waves.clear(queue, 16);
     }
 
     /// Clears all solid obstacles from the simulation grid.
@@ -695,9 +715,9 @@ impl FluidSolver {
         self.obstacles.clear(queue, 16);
     }
 
-    /// Reallocates all simulation (`velocity`, `pressure`, `divergence`, `curl`, `obstacles`)
+    /// Reallocates all simulation (`velocity`, `pressure`, `divergence`, `curl`, `obstacles`, `waves`)
     /// and dye (`dye`, `scratch_dye`) textures when switching between 3D Volumetric Mode
-    /// (`64×64×64` / `128×128×128`) and 2D Classic Mode (`512×512×1` / `1024×1024×1`).
+    /// (`64×64×64`), 3D Shallow River Mode (`256×256×1`), and 2D Classic Mode (`512×512×1`).
     #[allow(clippy::too_many_arguments)]
     pub fn resize_all_grids(
         &mut self,
@@ -716,6 +736,7 @@ impl FluidSolver {
         self.divergence = GpuTexture::new(device, sim_w, sim_h, sim_d, tex_format, "divergence");
         self.curl = GpuTexture::new(device, sim_w, sim_h, sim_d, tex_format, "curl");
         self.obstacles = PingPongTexture::new(device, sim_w, sim_h, sim_d, tex_format, "obstacles");
+        self.waves = PingPongTexture::new(device, sim_w, sim_h, 1, tex_format, "waves");
         self.dye = PingPongTexture::new(device, dye_w, dye_h, dye_d, tex_format, "dye");
         self.scratch_dye = GpuTexture::new(device, dye_w, dye_h, dye_d, tex_format, "scratch_dye");
 
@@ -1200,7 +1221,50 @@ impl FluidSolver {
             }
         }
 
-        // Pass 8: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`).
+        // Pass 8: 2D Shallow-Water Free-Surface Wave PDE (`waves.wgsl`).
+        // Evolves propagating surface ripples, bow waves, and interactive mouse splashes in 3D River mode.
+        if self.enable_surface_waves && self.params.scenario_mode == 1 {
+            let waves_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("waves_bg"),
+                layout: &self.advect_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.waves.read.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.waves.write.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&self.curl.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                    },
+                ],
+            });
+            dispatch_compute_pass(
+                encoder,
+                "waves_pass",
+                &self.waves_pipeline,
+                &waves_bg,
+                (sim_wg.0, sim_wg.1, 1),
+            );
+            self.waves.swap();
+        }
+
+        // Pass 9: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`).
         let active_particles = self.params.particle_count.min(MAX_PARTICLES);
         if active_particles > 0 {
             let particles_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1326,6 +1390,10 @@ impl FluidSolver {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.waves.read.view),
                 },
             ],
         });

@@ -363,6 +363,19 @@ impl AppState {
                         .text("Channel Drag (Coasting)"),
                 )
                 .on_hover_text("Per-frame momentum retention along the river bed.");
+                if ui
+                    .checkbox(
+                        &mut self.solver.enable_surface_waves,
+                        "Propagating Surface Waves & Splashes",
+                    )
+                    .on_hover_text(
+                        "Solves the 2D Shallow-Water Wave PDE (D²h/Dt² = c²∇²h) so bow waves ahead of rocks, vortex-street ripples, and mouse click splashes radiate across the water and reflect off cylinders!",
+                    )
+                    .changed()
+                    && !self.solver.enable_surface_waves
+                {
+                    self.solver.waves.clear(&self.gpu.queue, 16);
+                }
             }
             ScenarioMode::Guinness => {
                 ui.label(egui::RichText::new("3. Guinness Settling Physics").strong());
@@ -515,6 +528,19 @@ impl AppState {
                 "Buoyancy & Gravity Forces",
             )
             .on_hover_text("Enables Boussinesq gravity, thermal lift, and Boycott convection.");
+            if ui
+                .checkbox(
+                    &mut self.solver.enable_surface_waves,
+                    "2D Shallow-Water Wave PDE (waves.wgsl)",
+                )
+                .on_hover_text(
+                    "Evolves free-surface height h and vertical velocity vh via Dvh/Dt = c²∇²h - γvh + S_flow + S_splash with Neumann wave reflection at solid obstacles.",
+                )
+                .changed()
+                && !self.solver.enable_surface_waves
+            {
+                self.solver.waves.clear(&self.gpu.queue, 16);
+            }
 
             ui.separator();
             ui.label("Numerical Schemes & Rheology");
