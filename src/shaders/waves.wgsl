@@ -43,15 +43,17 @@ fn step_waves(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let c3 = vec3<i32>(coords, 0);
-    let obs_here = textureLoad(obs_in, c3, 0);
+    let z_mid = clamp(i32(params.sim_depth * 0.5), 0, max(i32(params.sim_depth) - 1, 0));
+    let c_sim = vec3<i32>(coords, z_mid);
+    let c_wave = vec3<i32>(coords, 0);
+    let obs_here = textureLoad(obs_in, c_sim, 0);
     if is_obstacle_solid(obs_here) {
-        textureStore(wave_out, c3, vec4<f32>(0.0));
+        textureStore(wave_out, c_wave, vec4<f32>(0.0));
         return;
     }
 
     let uv = texel_to_uv(coords, params.inv_sim_size);
-    let vel = textureLoad(vel_in, c3, 0).xy;
+    let vel = textureLoad(vel_in, c_sim, 0).xy;
 
     // 1. Evaluate wave state and its 4 neighbors in the SAME gently-advected frame around `prev_uv`
     //    using a 2-texel stencil radius (`dx, dy = 2.0 * inv_sim_size`).
@@ -87,9 +89,9 @@ fn step_waves(@builtin(global_invocation_id) id: vec3<u32>) {
     let bow_force = clamp(dot(vel, grad_obs) * 0.0022, -0.12, 0.16);
 
     // (b) Smooth vortex-wake ripple forcing from shedding von Kármán eddies:
-    let curl_c = textureLoad(curl_in, c3, 0).x;
-    let curl_r = textureLoad(curl_in, vec3<i32>(min(coords.x + 2, dims.x - 1), coords.y, 0), 0).x;
-    let curl_l = textureLoad(curl_in, vec3<i32>(max(coords.x - 2, 0), coords.y, 0), 0).x;
+    let curl_c = textureLoad(curl_in, c_sim, 0).x;
+    let curl_r = textureLoad(curl_in, vec3<i32>(min(coords.x + 2, dims.x - 1), coords.y, z_mid), 0).x;
+    let curl_l = textureLoad(curl_in, vec3<i32>(max(coords.x - 2, 0), coords.y, z_mid), 0).x;
     let curl_smooth = 0.5 * curl_c + 0.25 * (curl_r + curl_l);
     let wake_force = clamp(curl_smooth * 0.0055, -0.09, 0.09) * smoothstep(20.0, 80.0, length(vel));
 
@@ -118,5 +120,5 @@ fn step_waves(@builtin(global_invocation_id) id: vec3<u32>) {
     // Pre-filtered surface slope `(dh_dx, dh_dz)` scaled so wave crests catch crisp sky/sun reflections:
     let dh_dx = clamp((w_r.x - w_l.x) * 32.0, -0.38, 0.38);
     let dh_dz = clamp((w_t.x - w_b.x) * 32.0, -0.38, 0.38);
-    textureStore(wave_out, c3, vec4<f32>(h, vh, dh_dx, dh_dz));
+    textureStore(wave_out, c_wave, vec4<f32>(h, vh, dh_dx, dh_dz));
 }

@@ -350,6 +350,130 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
     return eval_3d_surface_markers(surface_sim_uv, water_col);
 }
 
+// ============================================================================
+// Analytical 3D Vessel Geometry & Raymarcher (`MilkCoffee` Mug & `Guinness` Pint Glass)
+// ============================================================================
+
+// Returns the analytical inner radius $R(v)$ of the 3D container at normalized vertical coordinate
+// `v = 0.5 - p.y` in `[0, 1]` (`0` = top, `1` = bottom):
+// - `scenario_mode == 2` (`Guinness`): Exact tulip pint glass profile matching `scenarios.rs`.
+// - `scenario_mode == 0` (`MilkCoffee`): Cylindrical espresso mug with a gently rounded bottom corner.
+fn vessel_inner_radius(v: f32) -> f32 {
+    if params.scenario_mode == 2u {
+        let t = clamp((0.92 - v) / 0.84, 0.0, 1.0);
+        let taper = 0.185 + (0.305 - 0.185) * smoothstep(0.0, 0.82, t);
+        let tulip_lip = -0.012 * smoothstep(0.78, 1.0, t);
+        return taper + tulip_lip;
+    }
+    let bottom_round = 0.025 * smoothstep(0.86, 0.93, v);
+    return 0.405 - bottom_round;
+}
+
+// Signed distance to the liquid interior of the 3D vessel (`<= 0` inside liquid, `> 0` outside).
+fn vessel_liquid_sdf(p: vec3<f32>) -> f32 {
+    let v = 0.5 - p.y;
+    let r = length(p.xz);
+    let r_inner = vessel_inner_radius(v);
+    let top_y = select(0.435, 0.430, params.scenario_mode == 2u);
+    let bot_y = select(-0.425, -0.415, params.scenario_mode == 2u);
+    return max(r - r_inner, max(p.y - top_y, bot_y - p.y));
+}
+
+// Analytical outward normal of the 3D vessel at `p` (incorporating top meniscus waves from `waves_tex`).
+fn vessel_surface_normal(p: vec3<f32>) -> vec3<f32> {
+    let top_y = select(0.435, 0.430, params.scenario_mode == 2u);
+    let bot_y = select(-0.425, -0.415, params.scenario_mode == 2u);
+    if p.y >= top_y - 0.008 {
+        // Top liquid meniscus: perturb normal with live propagating ripples from `waves_tex`!
+        let w_uv = vec2<f32>(p.x + 0.5, p.z + 0.5);
+        let wave = sample_water_wave(w_uv.x, w_uv.y);
+        return normalize(vec3<f32>(-wave.z * 0.45, 1.0, -wave.w * 0.45));
+    }
+    if p.y <= bot_y + 0.008 {
+        return vec3<f32>(0.0, -1.0, 0.0);
+    }
+    // Curved side wall normal (including vertical taper derivative dR/dy for the tulip pint glass):
+    let v = 0.5 - p.y;
+    let dr_dy = (vessel_inner_radius(v - 0.01) - vessel_inner_radius(v + 0.01)) / 0.02;
+    let rad_dir = normalize(vec3<f32>(p.x, 0.0, p.z));
+    return normalize(vec3<f32>(rad_dir.x, -dr_dy, rad_dir.z));
+}
+
+// Finds the exact `[t_entry, t_exit]` interval where the ray `ro + rd * t` intersects the smooth
+// analytical 3D vessel (`MilkCoffee` mug or `Guinness` tulip pint glass), plus a glass rim highlight
+// for rays grazing the outer dielectric glass wall!
+fn intersect_smooth_vessel(ro: vec3<f32>, rd: vec3<f32>, t_box: vec2<f32>) -> vec3<f32> {
+    let max_r = select(0.425, 0.325, params.scenario_mode == 2u);
+    let cyl_hit = intersect_cylinder_xz(ro, rd, max_r);
+    let y_box = intersect_aabb(ro, rd, vec3<f32>(-max_r, -0.45, -max_r), vec3<f32>(max_r, 0.45, max_r));
+    let t0 = max(max(cyl_hit.x, y_box.x), max(t_box.x, 0.0));
+    let t1 = min(min(cyl_hit.y, y_box.y), t_box.y);
+    if t0 >= t1 || t1 <= 0.0 {
+        return vec3<f32>(1e5, -1e5, 0.0);
+    }
+
+    // March 28 coarse probes across `[t0, t1]` to bracket entry/exit into `vessel_liquid_sdf(p) <= 0`
+    // and track the closest approach `min_sdf` to the glass wall for anti-aliased dielectric rim rendering:
+    let probes = 28;
+    let dt = (t1 - t0) / f32(probes);
+    var found_in = false;
+    var t_in = t0;
+    var t_out = t1;
+    var min_sdf = 1e5;
+    var t_prev = t0;
+    var sdf_prev = vessel_liquid_sdf(ro + rd * t0);
+    min_sdf = min(min_sdf, sdf_prev);
+    if sdf_prev <= 0.0 {
+        found_in = true;
+        t_in = t0;
+    }
+
+    for (var i = 1; i <= probes; i = i + 1) {
+        let t_curr = t0 + f32(i) * dt;
+        let sdf_curr = vessel_liquid_sdf(ro + rd * t_curr);
+        min_sdf = min(min_sdf, sdf_curr);
+
+        if !found_in && sdf_curr <= 0.0 {
+            found_in = true;
+            // 5-step bisection to pinpoint exact smooth glass entry `t_in`:
+            var a = t_prev;
+            var b = t_curr;
+            for (var k = 0; k < 5; k = k + 1) {
+                let mid = 0.5 * (a + b);
+                if vessel_liquid_sdf(ro + rd * mid) <= 0.0 {
+                    b = mid;
+                } else {
+                    a = mid;
+                }
+            }
+            t_in = 0.5 * (a + b);
+        } else if found_in && sdf_prev <= 0.0 && sdf_curr > 0.0 {
+            // 5-step bisection to pinpoint exact smooth glass exit `t_out`:
+            var a = t_prev;
+            var b = t_curr;
+            for (var k = 0; k < 5; k = k + 1) {
+                let mid = 0.5 * (a + b);
+                if vessel_liquid_sdf(ro + rd * mid) <= 0.0 {
+                    a = mid;
+                } else {
+                    b = mid;
+                }
+            }
+            t_out = 0.5 * (a + b);
+            break;
+        }
+        t_prev = t_curr;
+        sdf_prev = sdf_curr;
+    }
+
+    // Dielectric glass wall & rim glow (`0 < min_sdf < 0.018`):
+    let glass_shell = exp(-pow(max(min_sdf, 0.0) / 0.0085, 2.0));
+    if !found_in {
+        return vec3<f32>(1e5, -1e5, glass_shell);
+    }
+    return vec3<f32>(t_in, t_out, glass_shell);
+}
+
 // Renders a 3D Cylindrical Container (Preset 0: Milk in Coffee Mug, Preset 2: Guinness Pint Glass)
 // or 3D Volumetric Tank by raymarching through `dye_tex` (`texture_3d<f32>`) and `obs_tex`.
 fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
@@ -384,51 +508,59 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
         return render_3d_water_pool(ro, rd, t_hit);
     }
 
-    // For cylindrical vessels (`MilkCoffee` mug `r = 0.42`, `Guinness` pint `r = 0.31`),
-    // intersect the bounding cylinder first so exterior rays exit in O(1) (0 raymarch steps!)
-    // and interior rays only march across the cylinder chord in 28 steps!
-    if params.scenario_mode == 0u || params.scenario_mode == 2u {
-        let cyl_r = select(0.42, 0.31, params.scenario_mode == 2u);
-        let cyl_hit = intersect_cylinder_xz(ro, rd, cyl_r);
-        let y_box = intersect_aabb(ro, rd, vec3<f32>(-cyl_r, -0.44, -cyl_r), vec3<f32>(cyl_r, 0.44, cyl_r));
-        t_hit = vec2<f32>(max(cyl_hit.x, y_box.x), min(cyl_hit.y, y_box.y));
-        if t_hit.x >= t_hit.y || t_hit.y <= 0.0 {
-            return bg;
+    let is_analytical_vessel = (params.scenario_mode == 0u || params.scenario_mode == 2u) && params.enable_obstacles != 0u;
+    var glass_rim_glow = 0.0;
+    if is_analytical_vessel {
+        let v_hit = intersect_smooth_vessel(ro, rd, t_hit);
+        glass_rim_glow = v_hit.z;
+        if v_hit.x >= v_hit.y {
+            // Ray grazed the outer dielectric glass wall without entering the liquid:
+            return bg + vec3<f32>(0.42, 0.45, 0.50) * glass_rim_glow * 0.65;
         }
+        t_hit = v_hit.xy;
     }
 
     let s_dims = sim_dims();
     let d_dims = dye_dims();
     let t_start = max(t_hit.x, 0.0);
     let t_end = t_hit.y;
-    let num_steps = 28;
-    let dt_step = (t_end - t_start) / f32(num_steps);
+    let chord_len = max(t_end - t_start, 1e-4);
+    let num_steps = 32;
+    let dt_step = chord_len / f32(num_steps);
+
+    // Compute smooth dielectric glass / top meniscus Fresnel reflection & studio specular highlight at `p_entry`:
+    let p_entry = ro + rd * t_start;
+    let uvw_entry = world_to_uvw(p_entry);
+    let entry_sim_uv = uvw_entry.xy;
+    let n_vessel = select(
+        normalize(vec3<f32>(p_entry.x, 0.0, p_entry.z)),
+        vessel_surface_normal(p_entry),
+        is_analytical_vessel,
+    );
+    let cos_theta = max(abs(dot(rd, n_vessel)), 0.0);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - cos_theta, 5.0);
+    let light_dir = normalize(vec3<f32>(-0.45, 0.72, 0.52));
+    let half_v = normalize(light_dir - rd);
+    let spec_glint = pow(max(dot(n_vessel, half_v), 0.0), 64.0) * 0.55;
+    let glass_spec = sample_env_sky(reflect(rd, n_vessel)) * (fresnel * 0.50)
+        + vec3<f32>(0.98, 0.94, 0.88) * spec_glint
+        + vec3<f32>(0.38, 0.40, 0.46) * glass_rim_glow * 0.30;
 
     var accum_col = vec3<f32>(0.0);
     var transmittance = 1.0;
-    var glass_spec = vec3<f32>(0.0);
-    var entered_vessel = false;
-    var entry_sim_uv = vec2<f32>(-1.0);
 
     for (var i = 0; i < num_steps; i = i + 1) {
         let t = t_start + (f32(i) + 0.5) * dt_step;
         let pos = ro + rd * t;
         let uvw = world_to_uvw(pos);
 
-        let obs = trilerp(obs_tex, uvw, s_dims);
-        let is_solid = params.enable_obstacles != 0u && obs_wall_coverage(obs) > 0.42;
-
-        if !entered_vessel && !is_solid {
-            entered_vessel = true;
-            entry_sim_uv = uvw.xy;
-            let r_norm = normalize(vec3<f32>(pos.x, 0.0, pos.z));
-            let cos_theta = abs(dot(rd, r_norm));
-            let fresnel = 0.04 + 0.96 * pow(1.0 - cos_theta, 5.0);
-            glass_spec = sample_env_sky(reflect(rd, r_norm)) * (fresnel * 0.55);
-        }
-
-        if is_solid {
-            continue;
+        // In Sandbox mode (or if the user painted interior walls inside the mug/pint glass),
+        // check `obs_tex` away from the outer analytical vessel wall:
+        if !is_analytical_vessel {
+            let obs = trilerp(obs_tex, uvw, s_dims);
+            if params.enable_obstacles != 0u && obs_wall_coverage(obs) > 0.45 {
+                continue;
+            }
         }
 
         let dye = trilerp(dye_tex, uvw, d_dims);
@@ -450,21 +582,32 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
             sample_col = signed_heatmap(w * 0.08);
             density = clamp(w * 0.25, 0.0, 6.0);
         } else if params.scenario_mode == 2u || params.display_mode == 7u {
+            // 3D Volumetric Guinness Pint Glass:
+            // Spectral Beer-Lambert ruby transmission + warm caramel subsurface scattering + ivory foam head!
             let phi = clamp(dye.a, 0.0, 1.0);
             let foam_dry = clamp(dye.r, 0.0, 1.0);
-            let stout_ruby = vec3<f32>(0.36, 0.04, 0.01);
-            let cascade_tan = vec3<f32>(0.88, 0.68, 0.42);
-            let creamy_head = vec3<f32>(0.97, 0.93, 0.84);
-            let is_foam = smoothstep(0.50, 0.72, max(phi, foam_dry));
-            sample_col = mix(mix(stout_ruby, cascade_tan, clamp(phi * 2.2, 0.0, 1.0)), creamy_head, is_foam);
-            density = 2.6 + phi * 5.5 + foam_dry * 8.0;
+            let sigma_a = vec3<f32>(2.15, 13.5, 34.0);
+            let stout_ruby = vec3<f32>(0.025, 0.006, 0.003) + vec3<f32>(0.48, 0.34, 0.24) * exp(-sigma_a * chord_len * 1.4);
+            let caramel_sss = vec3<f32>(0.64, 0.38, 0.16);
+            let cascade_tan = vec3<f32>(0.88, 0.69, 0.44);
+            let creamy_head = mix(vec3<f32>(0.86, 0.75, 0.58), vec3<f32>(0.97, 0.93, 0.84), smoothstep(0.55, 0.85, max(phi, foam_dry)));
+
+            let t_sss = 1.0 - exp(-phi * 3.8);
+            let is_foam = smoothstep(0.50, 0.72, max(phi, foam_dry * 0.9));
+            let liquid_tint = mix(stout_ruby, mix(caramel_sss, cascade_tan, clamp(phi * 1.8, 0.0, 1.0)), t_sss);
+            sample_col = mix(liquid_tint, creamy_head, is_foam);
+            density = 3.2 + phi * 5.8 + foam_dry * 9.0;
         } else {
+            // 3D Volumetric Milk in Coffee / Custom Tank:
+            // Two-stage Beer-Lambert espresso -> golden caramel -> steamed cream scattering!
             let m = max(dye.r, max(dye.g, dye.b));
-            let espresso = vec3<f32>(0.07, 0.035, 0.02);
-            let caramel = vec3<f32>(0.62, 0.34, 0.14);
-            let cream = clamp(dye.rgb, vec3<f32>(0.0), vec3<f32>(1.2));
-            sample_col = mix(espresso, mix(caramel, cream, smoothstep(0.15, 0.75, m)), smoothstep(0.01, 0.35, m));
-            density = 1.35 + m * 6.5;
+            let espresso = vec3<f32>(0.055, 0.028, 0.015);
+            let caramel = vec3<f32>(0.58, 0.31, 0.12);
+            let cream = clamp(dye.rgb, vec3<f32>(0.0), vec3<f32>(1.15));
+            let t_caramel = 1.0 - exp(-m * 2.5);
+            let t_cream = 1.0 - exp(-max(m - 0.12, 0.0) * 1.8);
+            sample_col = mix(mix(espresso, caramel, t_caramel), cream, t_cream * t_cream);
+            density = 1.65 + m * 6.8;
         }
 
         let a_step = 1.0 - exp(-density * dt_step);
@@ -475,9 +618,6 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
         }
     }
 
-    var final_col = accum_col + bg * transmittance + glass_spec;
-    if entry_sim_uv.x >= 0.0 {
-        final_col = eval_3d_surface_markers(entry_sim_uv, final_col);
-    }
-    return final_col;
+    let final_col = accum_col + bg * transmittance + glass_spec;
+    return eval_3d_surface_markers(entry_sim_uv, final_col);
 }

@@ -1222,8 +1222,8 @@ impl FluidSolver {
         }
 
         // Pass 8: 2D Shallow-Water Free-Surface Wave PDE (`waves.wgsl`).
-        // Evolves propagating surface ripples, bow waves, and interactive mouse splashes in 3D River mode.
-        if self.enable_surface_waves && self.params.scenario_mode == 1 {
+        // Evolves propagating surface ripples, bow waves, and interactive mouse splashes.
+        if self.enable_surface_waves {
             let waves_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("waves_bg"),
                 layout: &self.advect_bind_group_layout,
