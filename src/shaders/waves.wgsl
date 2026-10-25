@@ -75,47 +75,48 @@ fn step_waves(@builtin(global_invocation_id) id: vec3<u32>) {
     var vh = mix(w_c.y, w_avg.y, 0.18);
 
     // 2. Smooth Physical Wave Forcing Terms:
-    // (a) Smooth bow-wave pileup ahead of cylindrical rocks and wake trough behind them:
-    let step_o = params.inv_sim_size * 3.0;
+    // (a) Bow-wave pileup ahead of cylindrical rocks and wake trough behind them:
+    //     Use a wide 6-texel halo (`step_o = 6.0 * inv_sim_size`) around obstacles so the approaching
+    //     high-speed current (`vel`) strongly overlaps `grad_obs` outside the no-slip boundary layer!
+    let step_o = params.inv_sim_size * 6.0;
     let obs_r = trilerp(obs_in, vec3<f32>(uv.x + step_o.x, uv.y, 0.5), sim_dims()).x;
     let obs_l = trilerp(obs_in, vec3<f32>(uv.x - step_o.x, uv.y, 0.5), sim_dims()).x;
     let obs_t = trilerp(obs_in, vec3<f32>(uv.x, uv.y + step_o.y, 0.5), sim_dims()).x;
     let obs_b = trilerp(obs_in, vec3<f32>(uv.x, uv.y - step_o.y, 0.5), sim_dims()).x;
     let grad_obs = vec2<f32>(obs_r - obs_l, obs_t - obs_b);
-    let bow_force = clamp(dot(vel, grad_obs) * 0.00045, -0.04, 0.055);
+    let bow_force = clamp(dot(vel, grad_obs) * 0.0022, -0.12, 0.16);
 
-    // (b) Smooth vortex-wake ripple forcing (using 4-neighbor averaged curl to avoid single-pixel noise):
+    // (b) Smooth vortex-wake ripple forcing from shedding von Kármán eddies:
     let curl_c = textureLoad(curl_in, c3, 0).x;
     let curl_r = textureLoad(curl_in, vec3<i32>(min(coords.x + 2, dims.x - 1), coords.y, 0), 0).x;
     let curl_l = textureLoad(curl_in, vec3<i32>(max(coords.x - 2, 0), coords.y, 0), 0).x;
     let curl_smooth = 0.5 * curl_c + 0.25 * (curl_r + curl_l);
-    let wake_force = clamp(curl_smooth * 0.0012, -0.025, 0.025) * smoothstep(25.0, 95.0, length(vel));
+    let wake_force = clamp(curl_smooth * 0.0055, -0.09, 0.09) * smoothstep(20.0, 80.0, length(vel));
 
-    // (c) Smooth Interactive Mouse Splash Impulse:
+    // (c) Interactive Mouse Splash Impulse:
     var splash_force = 0.0;
     if params.splat_active != 0u && params.obstacle_brush_mode == 0u {
         let diff = uv - params.splat_pos;
         let r = max(params.splat_radius * 0.85, 0.025);
         let r2 = dot(diff, diff) / (r * r);
         if r2 < 6.0 {
-            let mouse_speed = clamp(length(params.splat_vel) * 0.003, 0.30, 1.2);
-            splash_force = -0.14 * mouse_speed * (1.0 - r2) * exp(-0.5 * r2);
+            let mouse_speed = clamp(length(params.splat_vel) * 0.004, 0.50, 2.0);
+            splash_force = -0.35 * mouse_speed * (1.0 - r2) * exp(-0.5 * r2);
         }
     }
 
-    // 3. Strictly CFL-stable Symplectic Euler time integration (`c_eff * dt << 0.5` stability limit):
+    // 3. Strictly CFL-stable Symplectic Euler time integration:
     let dt_clamped = min(params.dt, 0.02);
-    vh += dt_clamped * (95.0 * laplacian_h - 3.5 * h + bow_force + wake_force + splash_force);
+    vh += dt_clamped * (110.0 * laplacian_h - 3.0 * h + bow_force + wake_force + splash_force);
 
     // Non-reflecting sponge layer near the open left/right/top/bottom boundaries:
     let edge_sponge = smoothstep(0.02, 0.10, uv.x) * (1.0 - smoothstep(0.90, 0.98, uv.x))
         * smoothstep(0.02, 0.08, uv.y) * (1.0 - smoothstep(0.92, 0.98, uv.y));
-    vh *= 0.975 * mix(0.80, 1.0, edge_sponge);
-    h = clamp((h + dt_clamped * vh) * mix(0.85, 0.992, edge_sponge), -0.020, 0.022);
+    vh *= 0.985 * mix(0.80, 1.0, edge_sponge);
+    h = clamp((h + dt_clamped * vh) * mix(0.85, 0.995, edge_sponge), -0.028, 0.032);
 
-    // Clamp pre-filtered surface slope `(dh_dx, dh_dz)` to realistic gravity-wave slopes `[-0.22, 0.22]`
-    // so Snell's Law refraction never hits total internal reflection or pixel noise!
-    let dh_dx = clamp((w_r.x - w_l.x) * 14.0, -0.22, 0.22);
-    let dh_dz = clamp((w_t.x - w_b.x) * 14.0, -0.22, 0.22);
+    // Pre-filtered surface slope `(dh_dx, dh_dz)` scaled so wave crests catch crisp sky/sun reflections:
+    let dh_dx = clamp((w_r.x - w_l.x) * 32.0, -0.38, 0.38);
+    let dh_dz = clamp((w_t.x - w_b.x) * 32.0, -0.38, 0.38);
     textureStore(wave_out, c3, vec4<f32>(h, vh, dh_dx, dh_dz));
 }

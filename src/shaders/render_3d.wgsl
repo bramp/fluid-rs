@@ -275,14 +275,16 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         }
     }
 
-    // Dielectric Fresnel reflection & sun glint on the water surface / cut-away side wall:
+    // Dielectric Fresnel reflection, wave-slope shading & sun glint on the water surface:
     let cos_i = max(dot(-rd, n_entry), 0.0);
-    let fresnel = 0.02 + 0.98 * pow(1.0 - cos_i, 5.0);
+    let fresnel = 0.03 + 0.97 * pow(1.0 - cos_i, 4.0);
     let sky_refl = sample_env_sky(reflect(rd, n_entry));
     let half_v = normalize(light_dir - rd);
-    let sun_glint = pow(max(dot(n_entry, half_v), 0.0), 96.0) * select(1.4, 0.35, entered_side_wall);
-    let surface_spec = sky_refl * (fresnel * select(0.55, 0.28, entered_side_wall))
-        + vec3<f32>(1.0, 0.97, 0.90) * sun_glint;
+    let sun_glint = pow(max(dot(n_entry, half_v), 0.0), 42.0) * select(1.2, 0.35, entered_side_wall);
+    let wave_crest_light = clamp(dot(n_entry, light_dir) - dot(vec3<f32>(0.0, 1.0, 0.0), light_dir), -0.25, 0.25);
+    let surface_spec = sky_refl * (fresnel * select(0.65, 0.28, entered_side_wall))
+        + vec3<f32>(1.0, 0.97, 0.90) * sun_glint
+        + vec3<f32>(0.22, 0.45, 0.58) * wave_crest_light * select(0.85, 0.0, entered_side_wall);
 
     // Safe Snell's Law refraction into the 3D water slab (`n_air / n_water = 1.0 / 1.333`):
     let raw_refr = refract(rd, n_entry, 1.0 / 1.333);

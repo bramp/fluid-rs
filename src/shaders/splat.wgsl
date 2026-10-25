@@ -138,21 +138,30 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     // Milestone 13: River Surface Bubbles, Whitewater Foam & Wake Air Entrainment!
+    // In `RiverRocks` mode (`scenario_mode == 1`), air bubbles (`dye.a`) are entrained:
+    // 1. In the splashing bow-wave collar & separation shoulder around each cylinder (`obs_collar`), and
+    // 2. In high-shear wake eddies immediately downstream of boulders (`obs_upstream > 0.1`).
     if params.scenario_mode == 1u && !is_obstacle_solid(obs_here) {
         let local_vel = trilerp(vel_in, uvw, sim_dims()).xyz;
         let speed = length(local_vel);
-        let dx_o = vec3<f32>(params.inv_sim_size.x * 2.5, 0.0, 0.0);
-        let dy_o = vec3<f32>(0.0, params.inv_sim_size.y * 2.5, 0.0);
-        let obs_neighbor = max(
-            trilerp(obs_in, uvw - dx_o, sim_dims()).x,
-            max(trilerp(obs_in, uvw + dy_o, sim_dims()).x, trilerp(obs_in, uvw - dy_o, sim_dims()).x),
-        );
-        if obs_neighbor > 0.15 && speed > 55.0 {
-            let wake_foam = clamp((speed - 55.0) * 0.0025, 0.0, 0.18) * smoothstep(0.15, 0.45, obs_neighbor);
+        let s_dims = sim_dims();
+
+        // Check if there is a boulder 2..6 simulation texels upstream (`-X`) or beside (`±Y`) this point:
+        let obs_up1 = trilerp(obs_in, uvw - vec3<f32>(params.inv_sim_size.x * 3.0, 0.0, 0.0), s_dims).x;
+        let obs_up2 = trilerp(obs_in, uvw - vec3<f32>(params.inv_sim_size.x * 7.0, 0.0, 0.0), s_dims).x;
+        let obs_yp  = trilerp(obs_in, uvw + vec3<f32>(0.0, params.inv_sim_size.y * 3.5, 0.0), s_dims).x;
+        let obs_yn  = trilerp(obs_in, uvw - vec3<f32>(0.0, params.inv_sim_size.y * 3.5, 0.0), s_dims).x;
+        let near_rock = max(max(obs_up1, obs_up2 * 0.8), max(obs_yp, obs_yn));
+
+        if near_rock > 0.08 && speed > 20.0 {
+            // Sub-grid cellular bubble texture so whitewater looks like aerated foam clusters rather than flat paint:
+            let p_grid = uvw.xy * params.dye_size * 0.35;
+            let bubble_tex = 0.55 + 0.45 * sin(p_grid.x * 3.7 + p_grid.y * 2.3) * cos(p_grid.x * 2.1 - p_grid.y * 4.1);
+            let wake_foam = clamp((speed - 20.0) * 0.0045, 0.0, 0.35) * smoothstep(0.08, 0.40, near_rock) * bubble_tex;
             dye.a = clamp(dye.a + wake_foam, 0.0, 1.0);
-            dye = vec4<f32>(mix(dye.rgb, vec3<f32>(0.92, 0.96, 1.0), wake_foam * 0.65), dye.a);
         }
-        dye.a *= 0.992;
+        // Whitewater surface bubbles persist long enough to trail down the von Kármán vortex street (`0.9965`).
+        dye.a *= 0.9965;
     }
 
     let is_river_left_inlet = params.scenario_mode == 1u && uvw.x < 0.04 && uvw.y > 0.06 && uvw.y < 0.94;
