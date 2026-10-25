@@ -53,14 +53,14 @@ pub fn screen_uv_to_volume_uvw(
     let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let rd = (forward * CAMERA_FOV_SCALE + right * ndc.x + up * ndc.y).normalize_or_zero();
 
-    // 1. In `RiverRocks` mode (`ScenarioMode::RiverRocks`), intersect the horizontal water surface plane `y = 0.16`:
+    // 1. In `RiverRocks` mode (`ScenarioMode::RiverRocks`), intersect the shallow horizontal water surface plane `y = -0.08`:
     if scenario == ScenarioMode::RiverRocks && rd.y.abs() > 1e-3 {
-        let t_water = ((0.16 - ro.y) / rd.y).max(0.1);
+        let t_water = ((-0.08 - ro.y) / rd.y).max(0.1);
         let hit_p = ro + rd * t_water;
         return Vec3::new(
             (hit_p.x + 0.5).clamp(0.02, 0.98),
             (hit_p.z + 0.5).clamp(0.02, 0.98),
-            0.35,
+            0.5,
         );
     }
 

@@ -190,28 +190,21 @@ fn overlay_boundary_and_cursor_markers(uv: vec2<f32>, base_color: vec3<f32>, obs
     var color = base_color;
 
     // 1. Liquid Source (Inlet) visual indicator (`obs.y > 0.1`):
-    //    Draws a subtle emerald-cyan glowing rim & gentle flow chevrons pointing along `obs_source_dir(obs)`.
+    //    Draws a clean emerald-cyan glowing rim without sine-wave ripples.
     if obs.x < 0.25 && obs.y > 0.10 {
         let strength = smoothstep(0.10, 0.65, obs.y);
-        let dir = obs_source_dir(obs);
-        let perp = vec2<f32>(-dir.y, dir.x);
-        let t = f32(params.frame_counter) * 0.08;
-        let along = dot(uv * 24.0, dir) - t;
-        let across = abs(fract(dot(uv * 10.0, perp)) - 0.5);
-        let chevron = 0.5 + 0.5 * sin(along * 6.28318 - across * 4.5);
         let edge_rim = smoothstep(0.10, 0.45, obs.y) * (1.0 - smoothstep(0.55, 0.92, obs.y));
-        let source_col = vec3<f32>(0.10, 0.92, 0.68) * (0.35 + 0.65 * chevron) + vec3<f32>(0.4, 1.0, 0.85) * edge_rim;
-        color = mix(color, source_col, strength * 0.30);
+        let source_col = vec3<f32>(0.10, 0.92, 0.68) * 0.55 + vec3<f32>(0.4, 1.0, 0.85) * edge_rim;
+        color = mix(color, source_col, strength * 0.28);
     }
 
     // 2. Liquid Drain (Outlet / Sink) visual indicator (`obs.y < -0.1`):
-    //    Draws a subtle warm amber/coral sink rim showing where liquid exits.
+    //    Draws a clean warm amber/coral sink rim showing where liquid exits.
     if obs.x < 0.25 && obs.y < -0.10 {
         let strength = smoothstep(0.10, 0.65, -obs.y);
-        let grate = 0.5 + 0.5 * sin((uv.x + uv.y) * 90.0) * sin((uv.x - uv.y) * 90.0);
         let edge_rim = smoothstep(0.10, 0.45, -obs.y) * (1.0 - smoothstep(0.55, 0.92, -obs.y));
-        let drain_col = mix(vec3<f32>(0.02, 0.01, 0.02), vec3<f32>(0.95, 0.38, 0.20), grate * 0.45 + edge_rim * 0.8);
-        color = mix(color, drain_col, strength * 0.35);
+        let drain_col = vec3<f32>(0.95, 0.38, 0.20) * (0.45 + edge_rim * 0.75);
+        color = mix(color, drain_col, strength * 0.30);
     }
 
     return color;

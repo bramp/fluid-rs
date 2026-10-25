@@ -55,29 +55,38 @@ fn sample_env_sky(rd: vec3<f32>) -> vec3<f32> {
 // 2. **Vorticity / Turbulence Surface Dimples ($\Delta h_\omega \propto -|\boldsymbol{\omega}|^2$)**:
 //    In real rivers, shedding von Kármán eddies and turbulent shear layers create localized
 //    centrifugal pressure drops that dimple and ripple the free surface along the vortex street.
+// Shallow river vertical constants (1/4 of the previous `0.64` depth = `0.16` depth):
+// - Riverbed floor at `y = -0.24`
+// - Mean water surface at `y = -0.08` (water column thickness = `0.16`)
+// - Boulders rise from `-0.24` up to `+0.04`, protruding cleanly above the shallow stream!
+const RIVER_BED_Y: f32 = -0.24;
+const RIVER_SURFACE_Y: f32 = -0.08;
+const RIVER_DEPTH: f32 = 0.16;
+
 fn eval_water_surface_height(u: f32, w: f32) -> f32 {
     let s_dims = sim_dims();
     let sample_uvw = vec3<f32>(u, w, 0.5);
     let p = trilerp(pressure_tex, sample_uvw, s_dims).x;
 
-    // Subtract the background linear channel pressure ramp $P_{\text{head}}(1 - u)$ so the
-    // river has a level mean depth and only local rock/turbulence pressure anomalies raise/lower the surface.
+    // Subtract the background linear channel pressure ramp $P_{\text{head}}(1 - u)$ and taper
+    // at the left/right open boundaries so only interior boulders & eddies deform the surface.
     let drag = max(1.0 - params.velocity_dissipation, 0.002);
     let p_head = drag * params.inflow_velocity * params.sim_size.x;
     let p_background = p_head * (1.0 - u);
-    let p_pert = p - p_background;
+    let boundary_taper = smoothstep(0.03, 0.12, u) * (1.0 - smoothstep(0.88, 0.97, u));
+    let p_pert = (p - p_background) * boundary_taper;
 
-    // Sample local vorticity $\boldsymbol{\omega} = \nabla \times \mathbf{u}$ and vertical/transverse shear:
+    // Sample local vorticity $\boldsymbol{\omega} = \nabla \times \mathbf{u}$:
     let curl_vec = trilerp(curl_tex, sample_uvw, s_dims).xyz;
-    let vort_mag = length(curl_vec);
+    let vort_mag = length(curl_vec) * boundary_taper;
 
-    let bow_and_wake_h = clamp(p_pert * 0.00055, -0.045, 0.055);
-    let vortex_dimple = -clamp(vort_mag * 0.0035, 0.0, 0.028);
-    return 0.16 + bow_and_wake_h + vortex_dimple;
+    let bow_and_wake_h = clamp(p_pert * 0.00035, -0.025, 0.032);
+    let vortex_dimple = -clamp(vort_mag * 0.0022, 0.0, 0.018);
+    return RIVER_SURFACE_Y + bow_and_wake_h + vortex_dimple;
 }
 
-// Evaluates subtle 3D boundary markers (Source = emerald glow, Drain = amber glow)
-// on the water surface or vessel wall at horizontal simulation coordinates `sim_uv` in `[0, 1]^2`.
+// Evaluates clean, subtle 3D boundary markers (Source = soft emerald tint, Drain = soft amber tint)
+// without any procedural sine waves.
 fn eval_3d_surface_markers(sim_uv: vec2<f32>, base_col: vec3<f32>) -> vec3<f32> {
     if !show_boundary_markers() {
         return base_col;
@@ -88,21 +97,16 @@ fn eval_3d_surface_markers(sim_uv: vec2<f32>, base_col: vec3<f32>) -> vec3<f32> 
 
     if obs.x < 0.25 && obs.y > 0.10 {
         let strength = smoothstep(0.10, 0.65, obs.y);
-        let dir = obs_source_dir(obs);
-        let perp = vec2<f32>(-dir.y, dir.x);
-        let t = f32(params.frame_counter) * 0.08;
-        let along = dot(sim_uv * 24.0, dir) - t;
-        let across = abs(fract(dot(sim_uv * 10.0, perp)) - 0.5);
-        let chevron = smoothstep(0.15, 0.65, 0.5 + 0.5 * sin(along * 6.28318 - across * 5.0));
-        let source_col = vec3<f32>(0.12, 0.95, 0.72) * (0.4 + 0.6 * chevron);
-        col = mix(col, source_col, strength * 0.35);
+        let edge_rim = smoothstep(0.10, 0.45, obs.y) * (1.0 - smoothstep(0.55, 0.92, obs.y));
+        let source_col = vec3<f32>(0.12, 0.90, 0.68) * 0.55 + vec3<f32>(0.45, 1.0, 0.85) * edge_rim;
+        col = mix(col, source_col, strength * 0.25);
     }
 
     if obs.x < 0.25 && obs.y < -0.10 {
         let strength = smoothstep(0.10, 0.65, -obs.y);
-        let grate = 0.5 + 0.5 * sin((sim_uv.x + sim_uv.y) * 90.0) * sin((sim_uv.x - sim_uv.y) * 90.0);
-        let drain_col = mix(vec3<f32>(0.05, 0.02, 0.02), vec3<f32>(0.98, 0.42, 0.20), grate * 0.65);
-        col = mix(col, drain_col, strength * 0.38);
+        let edge_rim = smoothstep(0.10, 0.45, -obs.y) * (1.0 - smoothstep(0.55, 0.92, -obs.y));
+        let drain_col = vec3<f32>(0.92, 0.38, 0.20) * (0.45 + edge_rim * 0.65);
+        col = mix(col, drain_col, strength * 0.25);
     }
 
     return col;
@@ -118,8 +122,20 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
     let d_dims = dye_dims();
     let light_dir = normalize(vec3<f32>(-0.35, 0.82, 0.45));
 
-    let t_start = max(t_bounds.x, 0.0);
-    let t_end = t_bounds.y;
+    // Clip the ray against the shallow river slab `y in [RIVER_BED_Y, 0.08]` (`-0.24..0.08`, 1/4 of box height)
+    // so all 56 raymarch steps concentrate inside the shallow stream and protruding boulders!
+    let slab_hit = intersect_aabb(
+        ro,
+        rd,
+        vec3<f32>(-0.48, RIVER_BED_Y, -0.48),
+        vec3<f32>(0.48, 0.08, 0.48),
+    );
+    if slab_hit.x >= slab_hit.y || slab_hit.y <= 0.0 {
+        return sample_env_sky(rd) * 0.45;
+    }
+
+    let t_start = max(slab_hit.x, max(t_bounds.x, 0.0));
+    let t_end = min(slab_hit.y, t_bounds.y);
     let num_steps = 56;
     let dt_step = (t_end - t_start) / f32(num_steps);
 
@@ -134,9 +150,9 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         let pos = ro + rd * t;
         let uvw = world_to_uvw(pos);
 
-        // 1. Check 3D Boulder / Obstacle intersection (`pos.y < -0.5 + obs_height`)
+        // 1. Check 3D Boulder / Obstacle intersection rising from `RIVER_BED_Y` (`-0.24`) up to `+0.04`
         let obs = trilerp(obs_tex, vec3<f32>(uvw.x, uvw.z, 0.5), s_dims);
-        let boulder_top = -0.48 + obs_dome_height(obs) * 0.72 * smoothstep(0.15, 0.50, obs_wall_coverage(obs));
+        let boulder_top = RIVER_BED_Y + obs_dome_height(obs) * 0.28 * smoothstep(0.15, 0.50, obs_wall_coverage(obs));
         if params.enable_obstacles != 0u && obs_wall_coverage(obs) > 0.22 && pos.y <= boulder_top {
             let eps = 0.015;
             let h_x1 = obs_dome_height(trilerp(obs_tex, vec3<f32>(clamp(uvw.x + eps, 0.0, 1.0), uvw.z, 0.5), s_dims));
@@ -147,7 +163,7 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
             let diff = max(dot(n_rock, light_dir), 0.15);
             let half_v = normalize(light_dir - rd);
             let spec = pow(max(dot(n_rock, half_v), 0.0), 36.0);
-            let wet_darkening = select(1.0, 0.68, pos.y < 0.18);
+            let wet_darkening = select(1.0, 0.68, pos.y < RIVER_SURFACE_Y + 0.015);
             let rock_col = (vec3<f32>(0.34, 0.37, 0.41) * diff + vec3<f32>(0.45) * spec) * wet_darkening;
             accum_col += transmittance * rock_col;
             transmittance = 0.0;
@@ -176,12 +192,12 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
                 surface_spec = sky_refl * (fresnel * 0.65) + vec3<f32>(1.0, 0.97, 0.90) * sun_glint;
             }
 
-            // Sample 3D dye & whitewater surface foam (`dye.a`) inside the water column
-            let sample_uvw = vec3<f32>(uvw.x, uvw.z, clamp((water_h - pos.y) / 0.65, 0.0, 1.0));
+            // Sample 3D dye & whitewater surface foam (`dye.a`) inside the shallow water column (`RIVER_DEPTH = 0.16`)
+            let sample_uvw = vec3<f32>(uvw.x, uvw.z, clamp((water_h - pos.y) / RIVER_DEPTH, 0.0, 1.0));
             let dye = trilerp(dye_tex, sample_uvw, d_dims);
 
-            if water_h - pos.y < 0.08 && dye.a > 0.02 {
-                let foam_density = dye.a * smoothstep(0.08, 0.0, water_h - pos.y) * 14.0;
+            if water_h - pos.y < 0.035 && dye.a > 0.02 {
+                let foam_density = dye.a * smoothstep(0.035, 0.0, water_h - pos.y) * 28.0;
                 let a_step = 1.0 - exp(-foam_density * dt_step);
                 accum_col += transmittance * a_step * vec3<f32>(0.95, 0.98, 1.0);
                 transmittance *= 1.0 - a_step;
@@ -190,25 +206,21 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
             let dye_conc = max(dye.r, max(dye.g, dye.b));
             let water_tint = vec3<f32>(0.06, 0.32, 0.46);
             let sample_col = mix(water_tint, clamp(dye.rgb, vec3<f32>(0.0), vec3<f32>(1.5)), clamp(dye_conc * 1.2, 0.0, 1.0));
-            let density = 1.15 + dye_conc * 4.5;
+            let density = 3.2 + dye_conc * 14.0;
             let a_step = 1.0 - exp(-density * dt_step);
             accum_col += transmittance * a_step * sample_col;
             transmittance *= 1.0 - a_step;
         }
     }
 
-    // 3. Open-Channel Riverbed & Sky Backdrop (No vertical pool walls!):
-    //    Only rays that actually point downward onto the riverbed floor (`floor_pos.y <= -0.475`)
-    //    receive riverbed tiles and refracted sunlight caustics. Rays that exit through the open
-    //    sides above the riverbed blend smoothly into the sky/water horizon!
+    // 3. Shallow Open-Channel Riverbed (`y = RIVER_BED_Y = -0.24`) & Sky Backdrop (No vertical walls!):
     if transmittance > 0.01 {
         let exit_pos = ro + rd * t_end;
-        if exit_pos.y <= -0.475 && rd.y < -1e-4 {
-            let t_floor = (-0.48 - ro.y) / rd.y;
+        if exit_pos.y <= RIVER_BED_Y + 0.005 && rd.y < -1e-4 {
+            let t_floor = (RIVER_BED_Y - ro.y) / rd.y;
             let floor_pos = ro + rd * t_floor;
             let floor_uv = clamp(vec2<f32>(floor_pos.x + 0.5, floor_pos.z + 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 
-            // Caustics only form where the water surface is physically curved by rocks or turbulence ($\nabla^2 h \ne 0$).
             let eps = 0.016;
             let hc  = eval_water_surface_height(floor_uv.x, floor_uv.y);
             let hx1 = eval_water_surface_height(clamp(floor_uv.x + eps, 0.0, 1.0), floor_uv.y);
@@ -222,8 +234,6 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
             let floor_col = base_bed * caustic * 0.85;
             accum_col += transmittance * floor_col;
         } else {
-            // Ray exited through the open sides of the river channel: show the sky/horizon backdrop
-            // instead of projecting vertical wall stripes!
             let bg_col = select(sample_env_sky(rd) * 0.45, vec3<f32>(0.06, 0.26, 0.38), hit_surface);
             accum_col += transmittance * bg_col;
         }
