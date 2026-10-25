@@ -248,92 +248,161 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
     let light_dir = normalize(vec3<f32>(-0.35, 0.82, 0.45));
     let sky_bg = sample_env_sky(rd) * 0.45;
 
-    // Only rays pointing downward (`rd.y < -1e-4`) can hit the horizontal water surface or riverbed.
-    if rd.y >= -1e-4 {
-        let cyl_hit = intersect_river_cylinders(ro, rd, max(t_bounds.x, 0.0), t_bounds.y);
-        if cyl_hit.x < 1e4 {
-            return shade_3d_cylinder_rock(ro + rd * cyl_hit.x, rd, cyl_hit.yzw, light_dir);
-        }
-        return sky_bg;
-    }
-
-    // 1. Intersect the ray with the water surface heightfield near `y = RIVER_SURFACE_Y`:
-    let t_plane = (RIVER_SURFACE_Y - ro.y) / rd.y;
-    let p_approx = ro + rd * t_plane;
-    if abs(p_approx.x) > 0.48 || abs(p_approx.z) > 0.48 || t_plane <= 0.0 {
-        let cyl_hit = intersect_river_cylinders(ro, rd, max(t_bounds.x, 0.0), t_bounds.y);
-        if cyl_hit.x < 1e4 {
-            return shade_3d_cylinder_rock(ro + rd * cyl_hit.x, rd, cyl_hit.yzw, light_dir);
-        }
-        return sky_bg;
-    }
-
-    // Refine the exact water surface intersection `t_water` using 2 fixed-point heightfield steps:
-    var uvw_surf = world_to_uvw(p_approx);
-    var water_h = eval_water_surface_height(uvw_surf.x, uvw_surf.z);
-    let t_water = (water_h - ro.y) / rd.y;
-    let p_surf = ro + rd * t_water;
-    uvw_surf = world_to_uvw(p_surf);
-    water_h = eval_water_surface_height(uvw_surf.x, uvw_surf.z);
-
-    // 2. Check if the ray hits a protruding 3D cylindrical rock ABOVE the water surface (`t_cyl < t_water`):
+    // First check if the ray hits any 3D cylindrical rock in `[t_bounds.x, t_bounds.y]`:
     let cyl_hit = intersect_river_cylinders(ro, rd, max(t_bounds.x, 0.0), t_bounds.y);
-    if cyl_hit.x <= t_water {
-        let p_rock = ro + rd * cyl_hit.x;
-        return shade_3d_cylinder_rock(p_rock, rd, cyl_hit.yzw, light_dir);
+
+    // Intersect the ray with the bounding box of the river slab `[-0.48, 0.48] x [RIVER_BED_Y, RIVER_SURFACE_Y + 0.03] x [-0.48, 0.48]`:
+    let water_box = intersect_aabb(
+        ro,
+        rd,
+        vec3<f32>(-0.48, RIVER_BED_Y, -0.48),
+        vec3<f32>(0.48, RIVER_SURFACE_Y + 0.03, 0.48),
+    );
+
+    if water_box.x >= water_box.y || water_box.y <= 0.0 {
+        if cyl_hit.x < 1e4 {
+            return shade_3d_cylinder_rock(ro + rd * cyl_hit.x, rd, cyl_hit.yzw, light_dir);
+        }
+        return sky_bg;
     }
 
-    // 3. Compute water surface normal, Fresnel sky reflection, and sun specular glint at `p_surf`:
+    let t_box_in = max(water_box.x, 0.0);
+    let p_box_in = ro + rd * t_box_in;
+    let uvw_box_in = world_to_uvw(p_box_in);
+    let h_at_box_in = eval_water_surface_height(uvw_box_in.x, uvw_box_in.z);
+
+    var hit_water = false;
+    var entered_side_wall = false;
+    var t_water_in = t_box_in;
+    var p_surf = p_box_in;
+    var uvw_surf = uvw_box_in;
+    var water_h = h_at_box_in;
+    var n_entry = vec3<f32>(0.0, 1.0, 0.0);
+
+    // Case A: Ray hits the vertical cut-away side face of the 3D water slab (`RIVER_BED_Y <= p_box_in.y <= h_at_box_in`)!
+    if p_box_in.y <= h_at_box_in && p_box_in.y >= RIVER_BED_Y {
+        hit_water = true;
+        entered_side_wall = true;
+        if abs(p_box_in.x) > abs(p_box_in.z) {
+            n_entry = vec3<f32>(sign(p_box_in.x), 0.0, 0.0);
+        } else {
+            n_entry = vec3<f32>(0.0, 0.0, sign(p_box_in.z));
+        }
+    } else if rd.y < -1e-4 {
+        // Case B: Ray enters from above the water surface (`p_box_in.y > h_at_box_in`) and travels downward:
+        let t_plane = (RIVER_SURFACE_Y - ro.y) / rd.y;
+        if t_plane >= t_box_in && t_plane <= water_box.y {
+            let p_approx = ro + rd * t_plane;
+            let uvw_approx = world_to_uvw(p_approx);
+            let h1 = eval_water_surface_height(uvw_approx.x, uvw_approx.z);
+            let t_refined = clamp((h1 - ro.y) / rd.y, t_box_in, water_box.y);
+            let p_ref = ro + rd * t_refined;
+            if abs(p_ref.x) <= 0.4805 && abs(p_ref.z) <= 0.4805 && p_ref.y >= RIVER_BED_Y {
+                hit_water = true;
+                t_water_in = t_refined;
+                p_surf = p_ref;
+                uvw_surf = world_to_uvw(p_surf);
+                water_h = eval_water_surface_height(uvw_surf.x, uvw_surf.z);
+            }
+        }
+    }
+
+    if !hit_water {
+        if cyl_hit.x < 1e4 {
+            return shade_3d_cylinder_rock(ro + rd * cyl_hit.x, rd, cyl_hit.yzw, light_dir);
+        }
+        return sky_bg;
+    }
+
+    // If a 3D cylindrical rock is hit BEFORE the water surface/side entry (`cyl_hit.x <= t_water_in`),
+    // shade the dry protruding part of the cylinder directly:
+    if cyl_hit.x <= t_water_in {
+        return shade_3d_cylinder_rock(ro + rd * cyl_hit.x, rd, cyl_hit.yzw, light_dir);
+    }
+
+    // Compute wave surface normal and wave curvature at `(uvw_surf.x, uvw_surf.z)`:
     let surface_sim_uv = vec2<f32>(uvw_surf.x, uvw_surf.z);
     let eps = 0.015;
     let hx1 = eval_water_surface_height(clamp(surface_sim_uv.x + eps, 0.0, 1.0), surface_sim_uv.y);
     let hx0 = eval_water_surface_height(clamp(surface_sim_uv.x - eps, 0.0, 1.0), surface_sim_uv.y);
     let hz1 = eval_water_surface_height(surface_sim_uv.x, clamp(surface_sim_uv.y + eps, 0.0, 1.0));
     let hz0 = eval_water_surface_height(surface_sim_uv.x, clamp(surface_sim_uv.y - eps, 0.0, 1.0));
-    let n_surf = normalize(vec3<f32>(-(hx1 - hx0) / (2.0 * eps), 1.0, -(hz1 - hz0) / (2.0 * eps)));
+    let n_wave = normalize(vec3<f32>(-(hx1 - hx0) / (2.0 * eps), 1.0, -(hz1 - hz0) / (2.0 * eps)));
 
-    let cos_i = max(dot(-rd, n_surf), 0.0);
-    let fresnel = 0.02 + 0.98 * pow(1.0 - cos_i, 5.0);
-    let sky_refl = sample_env_sky(reflect(rd, n_surf));
-    let half_v = normalize(light_dir - rd);
-    let sun_glint = pow(max(dot(n_surf, half_v), 0.0), 96.0) * 1.4;
-    let surface_spec = sky_refl * (fresnel * 0.55) + vec3<f32>(1.0, 0.97, 0.90) * sun_glint;
-
-    // 4. Trace underwater from `t_water` to either a submerged cylinder wall (`cyl_hit.x`) or the riverbed (`RIVER_BED_Y`):
-    let t_bed = (RIVER_BED_Y - ro.y) / rd.y;
-    let hit_submerged_cyl = cyl_hit.x < t_bed;
-    let t_bottom = min(cyl_hit.x, t_bed);
-    let water_path_len = max(t_bottom - t_water, 0.0);
-
-    var bottom_col = vec3<f32>(0.10, 0.28, 0.36);
-    if hit_submerged_cyl {
-        let p_sub_rock = ro + rd * cyl_hit.x;
-        bottom_col = shade_3d_cylinder_rock(p_sub_rock, rd, cyl_hit.yzw, light_dir) * 0.78;
-    } else {
-        let floor_pos = ro + rd * t_bed;
-        let floor_uv = clamp(vec2<f32>(floor_pos.x + 0.5, floor_pos.z + 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        let laplacian_h = (hx1 + hx0 + hz1 + hz0 - 4.0 * water_h) / (eps * eps);
-        let caustic = clamp(1.0 - laplacian_h * 0.028, 0.70, 1.65);
-        bottom_col = vec3<f32>(0.10, 0.28, 0.36) * caustic * 0.88;
+    if !entered_side_wall {
+        n_entry = n_wave;
     }
 
-    // 5. Continuous Beer-Lambert dye & whitewater foam integration across `water_path_len` (zero slicing!):
-    let p_mid = ro + rd * (t_water + 0.45 * water_path_len);
+    // Dielectric Fresnel reflection & sun glint on the water surface / cut-away glass wall:
+    let cos_i = max(dot(-rd, n_entry), 0.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - cos_i, 5.0);
+    let sky_refl = sample_env_sky(reflect(rd, n_entry));
+    let half_v = normalize(light_dir - rd);
+    let sun_glint = pow(max(dot(n_entry, half_v), 0.0), 96.0) * select(1.4, 0.35, entered_side_wall);
+    let surface_spec = sky_refl * (fresnel * select(0.55, 0.28, entered_side_wall))
+        + vec3<f32>(1.0, 0.97, 0.90) * sun_glint;
+
+    // Refract the ray into the 3D water slab (`n_air / n_water = 1.0 / 1.333`) for true depth parallax!
+    let rd_water = normalize(refract(rd, n_entry, 1.0 / 1.333));
+    let inner_box = intersect_aabb(
+        p_surf,
+        rd_water,
+        vec3<f32>(-0.48, RIVER_BED_Y, -0.48),
+        vec3<f32>(0.48, ROCK_TOP_Y, 0.48),
+    );
+    let t_sub_max = max(inner_box.y, 0.01);
+
+    // Check if the refracted underwater ray hits a submerged 3D cylinder wall:
+    let sub_cyl = intersect_river_cylinders(p_surf, rd_water, 0.002, t_sub_max);
+    let hit_sub_cyl = sub_cyl.x < t_sub_max;
+    let water_path_len = min(sub_cyl.x, t_sub_max);
+    let p_exit = p_surf + rd_water * water_path_len;
+
+    // Shade the underwater background (submerged cylinder wall, pebbled riverbed floor, or far water wall):
+    var bottom_col = vec3<f32>(0.08, 0.26, 0.35);
+    if hit_sub_cyl {
+        bottom_col = shade_3d_cylinder_rock(p_exit, rd_water, sub_cyl.yzw, light_dir) * 0.76;
+    } else if p_exit.y <= RIVER_BED_Y + 0.006 {
+        let floor_uv = clamp(vec2<f32>(p_exit.x + 0.5, p_exit.z + 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        // Subtle procedural riverbed stone mosaic so your eye perceives 3D depth parallax through the water:
+        let pebble_cell = fract(floor_uv * 18.0) - 0.5;
+        let pebble_shade = 0.90 + 0.10 * smoothstep(0.45, 0.15, length(pebble_cell));
+
+        // Sunlight caustics from wave curvature + soft underwater shadow around cylinders:
+        let f_hx1 = eval_water_surface_height(clamp(floor_uv.x + eps, 0.0, 1.0), floor_uv.y);
+        let f_hx0 = eval_water_surface_height(clamp(floor_uv.x - eps, 0.0, 1.0), floor_uv.y);
+        let f_hz1 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y + eps, 0.0, 1.0));
+        let f_hz0 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y - eps, 0.0, 1.0));
+        let f_hc  = eval_water_surface_height(floor_uv.x, floor_uv.y);
+        let laplacian_h = (f_hx1 + f_hx0 + f_hz1 + f_hz0 - 4.0 * f_hc) / (eps * eps);
+        let caustic = clamp(1.0 - laplacian_h * 0.032, 0.68, 1.75);
+
+        let bed_obs = sample_river_obs(floor_uv.x - 0.02, floor_uv.y).x;
+        let rock_shadow = 1.0 - 0.35 * smoothstep(0.10, 0.50, bed_obs);
+        bottom_col = vec3<f32>(0.11, 0.30, 0.38) * pebble_shade * caustic * rock_shadow;
+    }
+
+    // Sample the dye stream at entry and midpoint along the refracted underwater ray:
+    let p_mid = p_surf + rd_water * (0.45 * water_path_len);
     let uvw_mid = world_to_uvw(p_mid);
     let dye_surf = trilerp(dye_tex, vec3<f32>(surface_sim_uv, 0.5), d_dims);
     let dye_mid  = trilerp(dye_tex, vec3<f32>(uvw_mid.x, uvw_mid.z, 0.5), d_dims);
-    let dye = 0.55 * dye_surf + 0.45 * dye_mid;
+    let dye = select(0.55 * dye_surf + 0.45 * dye_mid, dye_surf, entered_side_wall);
 
     let dye_conc = max(dye.r, max(dye.g, dye.b));
-    let water_tint = vec3<f32>(0.06, 0.32, 0.46);
+    let water_tint = vec3<f32>(0.05, 0.30, 0.44);
     let stream_col = mix(water_tint, clamp(dye.rgb, vec3<f32>(0.0), vec3<f32>(1.35)), clamp(dye_conc * 1.15, 0.0, 1.0));
-    let extinction = 2.8 + dye_conc * 11.0;
+    let extinction = 2.6 + dye_conc * 9.5;
     let transmittance = exp(-extinction * water_path_len);
 
     var water_col = mix(stream_col, bottom_col, transmittance) + surface_spec;
 
-    // Blend buoyant whitewater surface foam (`dye_surf.a`) entrained in cylinder wakes:
-    if dye_surf.a > 0.015 {
+    // Highlight the meniscus line where the top water surface meets the cut-away side wall:
+    if entered_side_wall {
+        let meniscus_dist = abs(p_surf.y - water_h);
+        let meniscus_line = exp(-pow(meniscus_dist / 0.004, 2.0));
+        water_col = water_col * 0.88 + vec3<f32>(0.45, 0.72, 0.85) * meniscus_line * 0.45;
+    } else if dye_surf.a > 0.015 {
         let foam_alpha = clamp(dye_surf.a * 1.35, 0.0, 0.92);
         water_col = mix(water_col, vec3<f32>(0.95, 0.98, 1.0), foam_alpha);
     }
