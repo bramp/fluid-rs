@@ -5,7 +5,7 @@
 //! 2. [`egui`]: Builds the left-hand control panel and computes the remaining canvas rectangle.
 //! 3. [`FluidSolver`]: Steps the GPU compute simulation and renders the fluid into the canvas viewport.
 
-use glam::{Vec2, Vec3};
+use glam::Vec2;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -13,10 +13,11 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
+use crate::camera::screen_uv_to_volume_uvw;
 use crate::gpu_context::GpuContext;
 use crate::scenarios::{ScenarioMode, apply_scenario};
-use crate::solver::{FluidSolver, MAX_PARTICLES};
-use crate::uniforms::{BrushTool, DisplayMode};
+use crate::solver::FluidSolver;
+use crate::uniforms::{BrushTool, DisplayMode, FLAG_F32_INTERP, FLAG_SHOW_MARKERS};
 
 /// Default resolution (`512x512x1`) for the 2D physics grids.
 const SIM_RES_2D: u32 = 512;
@@ -29,9 +30,6 @@ const SIM_RES_3D: u32 = 64;
 
 /// Default resolution (`128x128x128`) for the 3D volumetric dye grid (`2,097,152` voxels).
 const DYE_RES_3D: u32 = 128;
-
-/// Width in logical points of the docked `egui` control sidebar.
-const SIDE_PANEL_WIDTH: f32 = 300.0;
 
 /// Holds the initialized GPU context, fluid solver, `egui` renderer, and interactive UI/mouse state.
 pub struct AppState {
@@ -63,15 +61,15 @@ pub struct AppState {
     pub splat_force: f32,
 
     /// Whether the left mouse button is currently pressed inside the fluid canvas.
-    mouse_down: bool,
+    pub(crate) mouse_down: bool,
     /// Whether the right mouse button is currently pressed (3D camera orbit in 3D mode, rock painting shortcut in 2D mode).
-    right_mouse_down: bool,
+    pub(crate) right_mouse_down: bool,
     /// Latest cursor position in physical window pixels.
     last_cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
     /// Previous cursor position in normalized canvas UV coordinates `[0.0, 1.0]`, used to compute velocity delta.
     last_mouse_uv: Option<Vec2>,
     /// Physical pixel rectangle of the window occupied by the fluid canvas (excluding the `egui` sidebar).
-    canvas_rect_px: egui::Rect,
+    pub(crate) canvas_rect_px: egui::Rect,
 }
 
 impl AppState {
@@ -164,101 +162,8 @@ impl AppState {
     }
 
     /// Projects a 2D viewport `uv` through the 3D orbit camera into normalized `[0, 1]^3` UVW volume coordinates.
-    ///
-    /// Matches the exact first-surface intersection of `render_3d_volume` and `render_3d_water_pool`
-    /// in `src/shaders/render.wgsl` so the 3D brush reticle and fluid/obstacle strokes land at the
-    /// exact pixel under the mouse cursor!
-    fn screen_uv_to_volume_uvw(&self, uv: Vec2) -> Vec3 {
-        if !self.is_3d_mode {
-            return Vec3::new(uv.x, uv.y, 0.5);
-        }
-
-        let yaw = self.solver.params.camera_yaw;
-        let pitch = self.solver.params.camera_pitch;
-        let dist = self.solver.params.camera_distance.max(0.8);
-
-        let cam_dir = Vec3::new(
-            pitch.cos() * yaw.sin(),
-            pitch.sin(),
-            pitch.cos() * yaw.cos(),
-        );
-        let ro = cam_dir * dist;
-        let forward = (-ro).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
-        let up = right.cross(forward);
-
-        let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        let fov_scale = 1.75;
-        let rd = (forward * fov_scale + right * ndc.x + up * ndc.y).normalize_or_zero();
-
-        // 1. In `RiverRocks` mode (`scenario_mode == 1`), intersect the horizontal water surface plane `y = 0.16`:
-        if self.scenario_mode == ScenarioMode::RiverRocks && rd.y.abs() > 1e-3 {
-            let t_water = ((0.16 - ro.y) / rd.y).max(0.1);
-            let hit_p = ro + rd * t_water;
-            return Vec3::new(
-                (hit_p.x + 0.5).clamp(0.02, 0.98),
-                (hit_p.z + 0.5).clamp(0.02, 0.98),
-                0.35,
-            );
-        }
-
-        // 2. In `MilkCoffee` or `Guinness` mode, intersect the front of the cylinder (`x^2 + z^2 = R^2`)
-        //    or top meniscus (`y = 0.43`), falling back to the front of the `[-0.48, 0.48]^3` AABB:
-        let inv_rd = Vec3::new(
-            1.0 / if rd.x.abs() < 1e-6 { 1e-6 } else { rd.x },
-            1.0 / if rd.y.abs() < 1e-6 { 1e-6 } else { rd.y },
-            1.0 / if rd.z.abs() < 1e-6 { 1e-6 } else { rd.z },
-        );
-        let t0 = (Vec3::splat(-0.48) - ro) * inv_rd;
-        let t1 = (Vec3::splat(0.48) - ro) * inv_rd;
-        let tmin = t0.min(t1);
-        let tmax = t0.max(t1);
-        let t_near = tmin.x.max(tmin.y).max(tmin.z).max(0.0);
-        let t_far = tmax.x.min(tmax.y).min(tmax.z);
-
-        let mut hit_p = if t_near < t_far {
-            // Step slightly inside the vessel/box from `t_near`
-            ro + rd * (t_near + 0.12 * (t_far - t_near))
-        } else {
-            let denom = rd.dot(forward).max(0.1);
-            ro + rd * (-ro.dot(forward) / denom)
-        };
-
-        // For cylindrical vessels (MilkCoffee mug `R = 0.40`, Guinness pint `R = 0.28`),
-        // ray-cylinder intersection finds the exact front wall hit:
-        if self.scenario_mode == ScenarioMode::MilkCoffee
-            || self.scenario_mode == ScenarioMode::Guinness
-        {
-            let r_cyl = if self.scenario_mode == ScenarioMode::Guinness {
-                0.28
-            } else {
-                0.40
-            };
-            let a = rd.x * rd.x + rd.z * rd.z;
-            let b = 2.0 * (ro.x * rd.x + ro.z * rd.z);
-            let c = ro.x * ro.x + ro.z * ro.z - r_cyl * r_cyl;
-            let disc = b * b - 4.0 * a * c;
-            if disc >= 0.0 && a > 1e-5 {
-                let t_cyl = (-b - disc.sqrt()) / (2.0 * a);
-                if t_cyl > 0.0 {
-                    let p_cyl = ro + rd * (t_cyl + 0.04);
-                    if (-0.43..=0.43).contains(&p_cyl.y) {
-                        hit_p = p_cyl;
-                    } else if rd.y < -1e-3 {
-                        let t_top = (0.43 - ro.y) / rd.y;
-                        if t_top > 0.0 {
-                            hit_p = ro + rd * t_top;
-                        }
-                    }
-                }
-            }
-        }
-
-        Vec3::new(
-            (hit_p.x + 0.5).clamp(0.02, 0.98),
-            (0.5 - hit_p.y).clamp(0.02, 0.98),
-            (hit_p.z + 0.5).clamp(0.05, 0.95),
-        )
+    fn screen_uv_to_volume_uvw(&self, uv: Vec2) -> glam::Vec3 {
+        screen_uv_to_volume_uvw(uv, self.is_3d_mode, self.scenario_mode, &self.solver.params)
     }
 
     /// Processes a single [`WindowEvent`] from `winit`.
@@ -411,660 +316,17 @@ impl AppState {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut clear_requested = false;
-        let mut clear_obstacles_requested = false;
-        let mut step_once_requested = false;
-        let mut requested_dye_res: Option<u32> = None;
-        let mut requested_scenario: Option<ScenarioMode> = None;
-        let mut requested_dimension_toggle: Option<bool> = None;
+        let mut actions = crate::ui::UiActions::default();
         let raw_input = self.egui_state.take_egui_input(&self.gpu.window);
-
-        let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            egui::SidePanel::left("controls_panel")
-                .default_width(SIDE_PANEL_WIDTH)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.heading("fluid-rs");
-                        ui.small("Interactive 3D & 2D Eulerian Fluid Simulator");
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(self.is_3d_mode, "🧊 3D Volumetric")
-                                .on_hover_text(
-                                    "Full 3D Navier-Stokes & Drift-Flux solver (64³ physics / 128³ dye) with 3D volumetric raymarching, webgpu-water free-surface waves & caustics, and Right-Click camera orbit.",
-                                )
-                                .clicked()
-                                && !self.is_3d_mode
-                            {
-                                requested_dimension_toggle = Some(true);
-                            }
-                            if ui
-                                .selectable_label(!self.is_3d_mode, "🖼️ 2D Classic")
-                                .on_hover_text(
-                                    "High-resolution 2D Eulerian solver (512² physics / 1024²–2048² dye) for ultra-crisp 2D cross-section experiments.",
-                                )
-                                .clicked()
-                                && self.is_3d_mode
-                            {
-                                requested_dimension_toggle = Some(false);
-                            }
-                        });
-                        if self.is_3d_mode {
-                            ui.small("🖱️ Left-Drag: Pour/Draw | Right-Drag: Orbit 3D | Scroll: Zoom");
-                        }
-                        ui.separator();
-
-                        // ====================================================
-                        // 1. Scene Preset & View Layer
-                        // ====================================================
-                        ui.label(egui::RichText::new("1. Scene Preset & View").strong())
-                            .on_hover_text("Select a preset scenario or start from a blank sandbox.");
-
-                        let prev_scenario = self.scenario_mode;
-                        egui::ComboBox::from_id_salt("scenario_mode_combo")
-                            .width(SIDE_PANEL_WIDTH - 28.0)
-                            .selected_text(self.scenario_mode.label())
-                            .show_ui(ui, |ui| {
-                                for scen in ScenarioMode::ALL {
-                                    ui.selectable_value(&mut self.scenario_mode, scen, scen.label())
-                                        .on_hover_text(scen.tooltip());
-                                }
-                            })
-                            .response
-                            .on_hover_text(self.scenario_mode.tooltip());
-                        if self.scenario_mode != prev_scenario {
-                            requested_scenario = Some(self.scenario_mode);
-                        }
-
-                        ui.small(self.scenario_mode.summary());
-
-                        ui.horizontal(|ui| {
-                            let reset_label = match self.scenario_mode {
-                                ScenarioMode::Guinness => "🍺 Re-Pour Fresh Pint",
-                                _ => "🔄 Reset Preset",
-                            };
-                            if ui
-                                .button(reset_label)
-                                .on_hover_text(
-                                    "Restore this preset's initial fluid, dye/bubbles, and boundary layout.",
-                                )
-                                .clicked()
-                            {
-                                requested_scenario = Some(self.scenario_mode);
-                            }
-                            let pause_label = if self.paused { "▶ Resume" } else { "⏸ Pause" };
-                            if ui
-                                .button(pause_label)
-                                .on_hover_text("Pause or resume the simulation loop.")
-                                .clicked()
-                            {
-                                self.paused = !self.paused;
-                            }
-                            if self.paused
-                                && ui
-                                    .button("⏭ Step")
-                                    .on_hover_text("Advance by exactly one frame while paused.")
-                                    .clicked()
-                            {
-                                step_once_requested = true;
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        ui.label("View Layer")
-                            .on_hover_text("Switch between artistic rendering and live physical debug heatmaps.");
-                        egui::ComboBox::from_id_salt("display_mode_combo")
-                            .width(SIDE_PANEL_WIDTH - 28.0)
-                            .selected_text(self.display_mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in DisplayMode::ALL {
-                                    ui.selectable_value(&mut self.display_mode, mode, mode.label())
-                                        .on_hover_text(mode.tooltip());
-                                }
-                            })
-                            .response
-                            .on_hover_text(self.display_mode.tooltip());
-
-                        ui.checkbox(
-                            &mut self.show_boundary_markers,
-                            "Show Source, Drain & Brush Markers",
-                        )
-                        .on_hover_text(
-                            "Highlights Liquid Sources (green directional chevrons), Drains (amber grates), and your active brush circle on the canvas.",
-                        );
-
-                        // ====================================================
-                        // 2. Canvas Drawing & Pouring Tools
-                        // ====================================================
-                        ui.separator();
-                        ui.label(egui::RichText::new("2. Canvas Tool (Draw on Screen)").strong())
-                            .on_hover_text(
-                                "You can build or modify any scene by drawing walls, directional liquid sources, and drains directly on the canvas!",
-                            );
-
-                        ui.horizontal_wrapped(|ui| {
-                            for tool in BrushTool::ALL {
-                                if ui
-                                    .selectable_label(self.brush_tool == tool, tool.short_label())
-                                    .on_hover_text(tool.tooltip())
-                                    .clicked()
-                                {
-                                    self.brush_tool = tool;
-                                }
-                            }
-                        });
-                        ui.small(self.brush_tool.tooltip());
-
-                        ui.add(
-                            egui::Slider::new(&mut self.splat_radius, 0.005..=0.08)
-                                .text("Brush Size"),
-                        )
-                        .on_hover_text("Radius of the active pouring, wall, source, drain, or eraser brush.");
-
-                        match self.brush_tool {
-                            BrushTool::FluidAndDye => {
-                                ui.add(
-                                    egui::Slider::new(&mut self.splat_force, 1.0..=50.0)
-                                        .text("Stirring Force"),
-                                )
-                                .on_hover_text(
-                                    "How strongly dragging the mouse pushes the fluid.",
-                                );
-                            }
-                            BrushTool::PaintSource => {
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.inflow_velocity,
-                                        15.0..=260.0,
-                                    )
-                                    .text("Source Jet Speed"),
-                                )
-                                .on_hover_text(
-                                    "Outflow speed of painted liquid sources (drag direction when painting sets the spray angle).",
-                                );
-                            }
-                            _ => {}
-                        }
-
-                        if self.display_mode == DisplayMode::RawDye
-                            || self.scenario_mode == ScenarioMode::Sandbox
-                            || self.scenario_mode == ScenarioMode::RiverRocks
-                        {
-                            ui.horizontal(|ui| {
-                                ui.label("Pour / Source Color");
-                                ui.color_edit_button_rgb(&mut self.splat_color)
-                                    .on_hover_text("Pigment color injected by 'Pour & Stir' and custom 'Liquid Sources'.");
-                            });
-                        }
-
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button("Clear Liquid")
-                                .on_hover_text(
-                                    "Empty all velocity, dye, and pressure while keeping walls, sources, and drains intact.",
-                                )
-                                .clicked()
-                            {
-                                clear_requested = true;
-                            }
-                            if ui
-                                .button("Clear All Walls/Sources")
-                                .on_hover_text(
-                                    "Erase all solid rocks, walls, liquid sources, and drains from the canvas.",
-                                )
-                                .clicked()
-                            {
-                                clear_obstacles_requested = true;
-                            }
-                        });
-
-                        // ====================================================
-                        // 3. Context-Sensitive Scene Physics
-                        // ====================================================
-                        ui.separator();
-                        match self.scenario_mode {
-                            ScenarioMode::MilkCoffee => {
-                                ui.label(egui::RichText::new("3. Coffee & Milk Physics").strong());
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.dye_diffusion,
-                                        0.0..=0.25,
-                                    )
-                                    .text("Milk Blending (Diffusion)"),
-                                )
-                                .on_hover_text(
-                                    "Fickian molecular diffusion rate (κ): spreads milk into neighboring espresso cells while conserving 100% of milk mass.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.ambient_density,
-                                        0.0..=0.8,
-                                    )
-                                    .text("Mug Thermal Circulation"),
-                                )
-                                .on_hover_text(
-                                    "Gentle hot-mug convection (warm espresso rising in the center, cooler espresso sinking at the walls) that continues folding milk at rest.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.buoyancy_alpha,
-                                        0.0..=3.0,
-                                    )
-                                    .text("Milk Weight (Gravity)"),
-                                )
-                                .on_hover_text(
-                                    "Downward gravitational pull on dense poured milk.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_vorticity_confinement,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.vorticity_strength,
-                                        0.0..=50.0,
-                                    )
-                                    .text("Swirl Crispness (Vorticity)"),
-                                )
-                                .on_hover_text(
-                                    "Amplifies fine rotational eddies so cream ribbons roll up into fractal curls.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.velocity_dissipation,
-                                        0.95..=1.0,
-                                    )
-                                    .text("Momentum Coasting"),
-                                )
-                                .on_hover_text(
-                                    "How long the coffee keeps swirling after you release the mouse (1.0 = no friction).",
-                                );
-                            }
-                            ScenarioMode::RiverRocks => {
-                                ui.label(egui::RichText::new("3. River & Vortex Street Physics").strong());
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.inflow_velocity,
-                                        10.0..=260.0,
-                                    )
-                                    .text("River Current Speed"),
-                                )
-                                .on_hover_text(
-                                    "Upstream hydrostatic pressure head driving the river from the Left Source (green) to the Right Drain (amber).",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_vorticity_confinement,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.vorticity_strength,
-                                        0.0..=50.0,
-                                    )
-                                    .text("Eddy Shedding (Vorticity)"),
-                                )
-                                .on_hover_text(
-                                    "Controls the strength of alternating von Kármán vortices shedding behind boulders.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.dye_diffusion,
-                                        0.0..=0.15,
-                                    )
-                                    .text("Stream Mixing (Diffusion)"),
-                                )
-                                .on_hover_text(
-                                    "How quickly the 7 colored river ribbons blend into each other downstream.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.velocity_dissipation,
-                                        0.95..=1.0,
-                                    )
-                                    .text("Channel Drag (Coasting)"),
-                                )
-                                .on_hover_text(
-                                    "Per-frame momentum retention along the river bed.",
-                                );
-                            }
-                            ScenarioMode::Guinness => {
-                                ui.label(egui::RichText::new("3. Guinness Settling Physics").strong());
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.bubble_slip_velocity,
-                                        0.0..=0.25,
-                                    )
-                                    .text("Bubble Slip Speed (v₀)"),
-                                )
-                                .on_hover_text(
-                                    "Unhindered upward terminal slip speed v₀ in the Conservative Finite-Volume Richardson-Zaki drift-flux equation J(φ) = -v₀ φ (1 - φ)^n.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.foam_yield_viscosity,
-                                        0.0..=1.0,
-                                    )
-                                    .text("Foam Yield Stress (τ_y)"),
-                                )
-                                .on_hover_text(
-                                    "Bingham / Herschel-Bulkley yield viscosity when bubble packing φ exceeds close-packing (φ > 0.58), locking the foam head into a self-supporting cap.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.buoyancy_beta,
-                                        0.0..=4.5,
-                                    )
-                                    .text("Bubble Buoyancy Lift (β)"),
-                                )
-                                .on_hover_text(
-                                    "Upward Boussinesq lift where bubble density exceeds the horizontal slice mean.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.buoyancy_alpha,
-                                        0.0..=3.5,
-                                    )
-                                    .text("Wall Cascade Sink (α)"),
-                                )
-                                .on_hover_text(
-                                    "Downward Boycott gravity-current strength in the bubble-depleted film along the outward-sloping pint glass walls.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_vorticity_confinement,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.vorticity_strength,
-                                        0.0..=40.0,
-                                    )
-                                    .text("Wave Roll Instability (ε)"),
-                                )
-                                .on_hover_text(
-                                    "Vorticity confinement along the shear layer between the descending wall film and rising core.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.particle_count,
-                                        0..=MAX_PARTICLES,
-                                    )
-                                    .text("Micro-Bubble Particles"),
-                                )
-                                .on_hover_text(
-                                    "Number of sub-grid Lagrangian GPU tracer particles advected alongside the Eulerian field.",
-                                );
-                            }
-                            ScenarioMode::Sandbox => {
-                                ui.label(egui::RichText::new("3. Sandbox Fluid Physics").strong());
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.inflow_velocity,
-                                        10.0..=260.0,
-                                    )
-                                    .text("Source Inflow Speed"),
-                                )
-                                .on_hover_text(
-                                    "Flow speed of any Liquid Sources (green chevrons) you draw on the canvas.",
-                                );
-                                ui.add_enabled(
-                                    self.solver.enable_vorticity_confinement,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.vorticity_strength,
-                                        0.0..=50.0,
-                                    )
-                                    .text("Swirl & Eddies (Vorticity)"),
-                                )
-                                .on_hover_text(
-                                    "Rotational booster force around vortex cores.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.kinematic_viscosity,
-                                        0.0..=0.25,
-                                    )
-                                    .text("Kinematic Viscosity (ν)"),
-                                )
-                                .on_hover_text(
-                                    "Navier-Stokes Newtonian momentum diffusion (ν∇²u) creating physical boundary layers.",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.bubble_slip_velocity,
-                                        0.0..=0.25,
-                                    )
-                                    .text("Drift-Flux Slip (v₀)"),
-                                )
-                                .on_hover_text(
-                                    "Enable > 0 to activate Conservative Richardson-Zaki hindered settling and Boycott cascades in your custom container!",
-                                );
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.dye_diffusion,
-                                        0.0..=0.25,
-                                    )
-                                    .text("Dye Mixing (Diffusion)"),
-                                )
-                                .on_hover_text("Mass-conserving Laplacian diffusion rate.");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.solver.params.dye_dissipation,
-                                        0.98..=1.0,
-                                    )
-                                    .text("Dye Retention"),
-                                )
-                                .on_hover_text("1.0 = dye never fades; < 1.0 = dye slowly fades out.");
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.buoyancy_alpha,
-                                        0.0..=3.5,
-                                    )
-                                    .text("Downward Gravity (α)"),
-                                )
-                                .on_hover_text("Pulls dense dye downward (+Y).");
-                                ui.add_enabled(
-                                    self.solver.enable_buoyancy,
-                                    egui::Slider::new(
-                                        &mut self.solver.params.buoyancy_beta,
-                                        0.0..=4.5,
-                                    )
-                                    .text("Upward Thermal Lift (β)"),
-                                )
-                                .on_hover_text("Lifts buoyant dye upward (-Y).");
-                            }
-                        }
-
-                        // ====================================================
-                        // 4. Collapsible Solver Stages & Advanced CFD
-                        // ====================================================
-                        ui.separator();
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("4. Solver Stages & Advanced CFD").strong(),
-                        )
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.small(
-                                "Toggle individual Navier-Stokes operator-splitting passes to see how each mathematical term works:",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_vorticity_confinement,
-                                "Vorticity Confinement (Swirl Boost)",
-                            )
-                            .on_hover_text(
-                                "Computes curl ω = ∇ × u and injects a tangential booster force f_vort = ε(N × ω) to restore fine turbulent swirls.",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_velocity_advection,
-                                "Velocity Self-Advection (Momentum)",
-                            )
-                            .on_hover_text(
-                                "Solves ∂u/∂t + (u · ∇)u = 0 so momentum carries itself across the grid.",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_pressure_projection,
-                                "Incompressibility (∇·u = 0 Projection)",
-                            )
-                            .on_hover_text(
-                                "Solves ∇²p = ∇·u* and subtracts ∇p. Uncheck to see Milestone 2's compressible Burgers shockwaves!",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_dye_advection,
-                                "High-Res Dye Transport",
-                            )
-                            .on_hover_text(
-                                "Advects the high-resolution dye/bubble texture along the velocity field.",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_obstacles,
-                                "Solid Walls & Obstacles (No-Slip)",
-                            )
-                            .on_hover_text(
-                                "Enforces u = 0 inside solid walls/rocks and ∂p/∂n = 0 pressure mirroring. Uncheck to let fluid pass ghost-like through walls!",
-                            );
-                            ui.checkbox(
-                                &mut self.solver.enable_buoyancy,
-                                "Buoyancy & Gravity Forces",
-                            )
-                            .on_hover_text(
-                                "Enables Boussinesq gravity, thermal lift, and Boycott convection.",
-                            );
-
-                            ui.separator();
-                            ui.label("Numerical Schemes & Rheology");
-                            let mut rk2_bool = self.solver.params.enable_rk2 != 0;
-                            if ui
-                                .checkbox(&mut rk2_bool, "RK2 Midpoint Streamline Trace")
-                                .on_hover_text(
-                                    "Uses 2nd-order Runge-Kutta midpoint velocity evaluation (x_mid = x - 0.5*dt*u) to follow curved streamlines around vortices and boulders without centrifugal drift.",
-                                )
-                                .changed()
-                            {
-                                self.solver.params.enable_rk2 = u32::from(rk2_bool);
-                            }
-                            ui.checkbox(
-                                &mut self.solver.enable_maccormack_advection,
-                                "2nd-Order MacCormack Advection",
-                            )
-                            .on_hover_text(
-                                "Reverses first-order numerical blur via forward-backward error correction clamped to local extrema.",
-                            );
-                            ui.checkbox(&mut self.use_f32_bilerp, "32-Bit Smooth Interpolation")
-                                .on_hover_text(
-                                    "Uncheck to simulate 8-bit hardware texture sampler weight quantization (1/256 texel steps).",
-                                );
-                            ui.checkbox(
-                                &mut self.solver.enable_sor_pressure,
-                                "Red-Black SOR Pressure Solver",
-                            )
-                            .on_hover_text(
-                                "Uses Red-Black checkerboard Gauss-Seidel with Successive Over-Relaxation (ω) for 5x-10x faster global pressure convergence than standard Jacobi.",
-                            );
-                            ui.add_enabled(
-                                self.solver.enable_pressure_projection && self.solver.enable_sor_pressure,
-                                egui::Slider::new(&mut self.solver.params.sor_omega, 1.0..=1.85)
-                                    .text("SOR Omega (ω)"),
-                            )
-                            .on_hover_text(
-                                "Over-relaxation factor ω (1.0 = Gauss-Seidel, ~1.65 = rapid SOR convergence).",
-                            );
-                            ui.add_enabled(
-                                self.solver.enable_pressure_projection,
-                                egui::Checkbox::new(
-                                    &mut self.solver.warm_start_pressure,
-                                    "Warm-Start Pressure Guess",
-                                ),
-                            )
-                            .on_hover_text(
-                                "Reuses the previous frame's pressure solution to accelerate convergence.",
-                            );
-                            ui.add_enabled(
-                                self.solver.enable_pressure_projection,
-                                egui::Slider::new(&mut self.solver.jacobi_iterations, 0..=80)
-                                    .text("Pressure Solver Steps"),
-                            )
-                            .on_hover_text(
-                                "Number of Poisson relaxation passes per frame.",
-                            );
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.solver.params.kinematic_viscosity,
-                                    0.0..=0.25,
-                                )
-                                .text("Kinematic Viscosity (ν)"),
-                            )
-                            .on_hover_text(
-                                "Newtonian momentum diffusion (ν∇²u) that conserves interior momentum while creating Prandtl boundary layers along solid walls.",
-                            );
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.solver.params.hindered_settling_exp,
-                                    1.0..=4.0,
-                                )
-                                .text("Richardson-Zaki Exp (n)"),
-                            )
-                            .on_hover_text(
-                                "Exponent n in hindered settling flux J(φ) = -v₀ φ (1 - φ)^n.",
-                            );
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.solver.params.particle_count,
-                                    0..=MAX_PARTICLES,
-                                )
-                                .text("Tracer Particles"),
-                            )
-                            .on_hover_text(
-                                "Number of sub-grid Lagrangian GPU tracer particles (0 to disable).",
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.solver.params.dt, 0.001..=0.05)
-                                    .text("Timestep (dt)"),
-                            )
-                            .on_hover_text("Simulation timestep Δt in seconds per frame.");
-
-                            if !self.is_3d_mode {
-                                ui.horizontal(|ui| {
-                                    ui.label("Dye Grid:")
-                                        .on_hover_text("Decoupled resolution of the 2D visual dye texture (physics runs at 512×512).");
-                                    let current_dye = self.solver.dye.width;
-                                    for res in [512u32, 1024, 2048] {
-                                        if ui
-                                            .selectable_label(current_dye == res, format!("{res}²"))
-                                            .on_hover_text(format!(
-                                                "Switch 2D dye texture resolution to {res}×{res}."
-                                            ))
-                                            .clicked()
-                                            && current_dye != res
-                                        {
-                                            requested_dye_res = Some(res);
-                                        }
-                                    }
-                                });
-                            }
-                        });
-
-                        ui.separator();
-                        ui.small(format!(
-                            "Physics: {}×{}×{} | Dye: {}×{}×{}",
-                            self.solver.velocity.width,
-                            self.solver.velocity.height,
-                            self.solver.velocity.depth,
-                            self.solver.dye.width,
-                            self.solver.dye.height,
-                            self.solver.dye.depth,
-                        ));
-                    });
-                });
-
-            // `available_rect()` is the logical area left over after docking the left SidePanel.
-            // Multiply by `pixels_per_point` (HiDPI / Retina scale factor) to get physical pixels.
-            let available = ctx.available_rect();
-            let ppp = ctx.pixels_per_point();
-            self.canvas_rect_px = egui::Rect::from_min_max(
-                egui::pos2(available.min.x * ppp, available.min.y * ppp),
-                egui::pos2(available.max.x * ppp, available.max.y * ppp),
-            );
+        let egui_ctx = self.egui_ctx.clone();
+        let full_output = egui_ctx.run(raw_input, |ctx| {
+            actions = self.build_ui(ctx);
         });
 
         self.egui_state
             .handle_platform_output(&self.gpu.window, full_output.platform_output);
 
-        if let Some(enable_3d) = requested_dimension_toggle {
+        if let Some(enable_3d) = actions.requested_dimension_toggle {
             self.is_3d_mode = enable_3d;
             if enable_3d {
                 self.splat_radius = 0.045;
@@ -1091,10 +353,10 @@ impl AppState {
                     1,
                 );
             }
-            requested_scenario = Some(self.scenario_mode);
+            actions.requested_scenario = Some(self.scenario_mode);
         }
 
-        if let Some(new_res) = requested_dye_res {
+        if let Some(new_res) = actions.requested_dye_res {
             let depth = if self.is_3d_mode { new_res } else { 1 };
             self.solver
                 .resize_dye_grid(&self.gpu.device, &self.gpu.queue, new_res, new_res, depth);
@@ -1111,7 +373,7 @@ impl AppState {
             }
         }
 
-        if let Some(scen) = requested_scenario {
+        if let Some(scen) = actions.requested_scenario {
             self.solver.clear(&self.gpu.queue);
             self.display_mode = apply_scenario(
                 scen,
@@ -1124,18 +386,25 @@ impl AppState {
             );
         }
 
-        if clear_requested {
+        if actions.clear_liquid {
             self.solver.clear(&self.gpu.queue);
         }
 
-        if clear_obstacles_requested {
+        if actions.clear_obstacles {
             self.solver.clear_obstacles(&self.gpu.queue);
         }
 
         // Sync UI parameters into SimParams before uploading to the GPU uniform buffer.
         self.solver.params.display_mode = self.display_mode as u32;
-        self.solver.params.use_f32_bilerp =
-            u32::from(self.use_f32_bilerp) | (u32::from(self.show_boundary_markers) << 1);
+        self.solver.params.use_f32_bilerp = (if self.use_f32_bilerp {
+            FLAG_F32_INTERP
+        } else {
+            0
+        }) | (if self.show_boundary_markers {
+            FLAG_SHOW_MARKERS
+        } else {
+            0
+        });
         self.solver.params.obstacle_brush_mode = if !self.is_3d_mode && self.right_mouse_down {
             BrushTool::PaintObstacle as u32
         } else {
@@ -1160,7 +429,7 @@ impl AppState {
 
         // 1. Run GPU fluid compute passes (unless paused, or if the user clicked "Step 1 Frame"
         // or is actively painting with the mouse).
-        if !self.paused || step_once_requested || self.solver.params.splat_active != 0 {
+        if !self.paused || actions.step_once || self.solver.params.splat_active != 0 {
             self.solver
                 .step(&self.gpu.device, &self.gpu.queue, &mut encoder);
         } else {

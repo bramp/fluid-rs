@@ -262,6 +262,11 @@ pub struct SimParams {
 // Compile-time check guaranteeing our Rust struct matches the 192-byte WGSL uniform layout.
 const _: () = assert!(std::mem::size_of::<SimParams>() == 192);
 
+/// Bit 0 (`1`) of [`SimParams::use_f32_bilerp`]: enables full 32-bit float trilinear/bilinear interpolation.
+pub const FLAG_F32_INTERP: u32 = 1 << 0;
+/// Bit 1 (`2`) of [`SimParams::use_f32_bilerp`]: renders on-screen Source (emerald) and Drain (amber) boundary markers.
+pub const FLAG_SHOW_MARKERS: u32 = 1 << 1;
+
 impl SimParams {
     /// Creates a [`SimParams`] initialized with sensible default physical constants for the given grid sizes.
     pub fn new(

@@ -72,6 +72,35 @@ fn inv_dye_dims() -> vec3<f32> {
     return vec3<f32>(params.inv_dye_size.x, params.inv_dye_size.y, params.inv_dye_depth);
 }
 
+// Returns `true` if on-screen Source and Drain visual overlays are enabled (Bit 1 of `use_f32_bilerp`).
+fn show_boundary_markers() -> bool {
+    return (params.use_f32_bilerp & 2u) != 0u;
+}
+
+// ============================================================================
+// Obstacle & Boundary Voxel Channel Accessors (`obs: vec4<f32>`)
+// ============================================================================
+// Each voxel in `obstacles` (`Rgba32Float`) encodes solid boundaries, sources, and drains:
+// - `obs.x`: Solid wall / boulder coverage in `[0.0, 1.0]` (`> 0.5` is solid no-slip).
+// - `obs.y`: Boundary emitter type (`> 0.25` = Liquid/Dye Source, `< -0.25` = Liquid Drain, `0.0` = Wall/Open).
+// - `obs.zw`: For Sources (`obs.y > 0.25`), the 2D unit spray direction `(dir_x, dir_y)`.
+// - `obs.w`: For Solid Walls/Rocks (`obs.x > 0.0`), the normalized 3D dome heightfield in `[0.0, 1.0]`.
+
+// Returns solid wall coverage in `[0.0, 1.0]`.
+fn obs_wall_coverage(obs: vec4<f32>) -> f32 {
+    return obs.x;
+}
+
+// Returns the 3D boulder / wall dome height in `[0.0, 1.0]`.
+fn obs_dome_height(obs: vec4<f32>) -> f32 {
+    return obs.w;
+}
+
+// Returns the 2D unit spray direction `(dir_x, dir_y)` of a painted Liquid Source.
+fn obs_source_dir(obs: vec4<f32>) -> vec2<f32> {
+    return select(vec2<f32>(1.0, 0.0), normalize(obs.zw), length(obs.zw) > 0.1);
+}
+
 // Returns `true` if `obs` texel represents a solid obstacle and obstacle boundaries are enabled.
 fn is_obstacle_solid(obs: vec4<f32>) -> bool {
     return params.enable_obstacles != 0u && obs.x > 0.5;

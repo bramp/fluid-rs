@@ -17,6 +17,9 @@ use crate::uniforms::{DisplayMode, SimParams};
 /// Shared WGSL header (`SimParams` struct and grid coordinate utilities) prepended to every shader.
 const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 
+/// 3D Volumetric Raymarcher & `webgpu-water` Free-Surface Wave/Caustics functions prepended to `render.wgsl`.
+const RENDER_3D_WGSL: &str = include_str!("shaders/render_3d.wgsl");
+
 /// Maximum number of sub-grid Lagrangian tracer particles allocated in the GPU storage/vertex buffer.
 pub const MAX_PARTICLES: u32 = 131_072;
 
@@ -34,6 +37,97 @@ fn create_shader_with_common(
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(Cow::Owned(combined)),
     })
+}
+
+// ============================================================================
+// Concise `wgpu` Bind Group Layout & Pipeline Helpers
+// ============================================================================
+
+/// Creates a uniform buffer [`wgpu::BindGroupLayoutEntry`] at `binding` visible to `visibility`.
+const fn bgl_uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// Creates a read-only 3D float texture [`wgpu::BindGroupLayoutEntry`] (`texture_3d<f32>`, unfilterable
+/// for full `Rgba32Float` software `trilerp`/`bilerp` compatibility).
+const fn bgl_texture_3d_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Creates a write-only 3D storage texture [`wgpu::BindGroupLayoutEntry`] (`texture_storage_3d<rgba32float, write>`).
+const fn bgl_storage_3d_entry(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D3,
+        },
+        count: None,
+    }
+}
+
+/// Compiles a [`wgpu::ComputePipeline`] for `entry_point` inside `module`.
+fn create_compute_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    label: &str,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+/// Records a single compute pass that binds `bind_group` at `@group(0)` and dispatches `workgroups`.
+fn dispatch_compute_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    workgroups: (u32, u32, u32),
+) {
+    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    cpass.set_pipeline(pipeline);
+    cpass.set_bind_group(0, bind_group, &[]);
+    cpass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
 }
 
 /// Manages all GPU simulation textures, uniform buffers, and compute/render pipelines.
@@ -173,346 +267,140 @@ impl FluidSolver {
             "obstacles",
         );
 
-        // --- Splat Compute Pipelines ---
-        // Injects Gaussian velocity impulses and dye pigment where the user drags the mouse.
+        // --- 1. Splat & Boundary Painting Compute Pipelines (`splat.wgsl`) ---
         let splat_shader =
             create_shader_with_common(device, "splat_shader", include_str!("shaders/splat.wgsl"));
-
         let splat_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("splat_bgl"),
                 entries: &[
-                    // @binding(0): Uniform parameters (`SimParams`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // @binding(1): Read-only input velocity texture
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(2): Write-only output velocity storage texture
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
-                    // @binding(3): Read-only input dye texture
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(4): Write-only output dye storage texture
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
-                    // @binding(5): Read-only input obstacles texture (`obs_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(6): Write-only output obstacles storage texture (`obs_out`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::COMPUTE), // vel_in
+                    bgl_storage_3d_entry(2, tex_format),                  // vel_out
+                    bgl_texture_3d_entry(3, wgpu::ShaderStages::COMPUTE), // dye_in
+                    bgl_storage_3d_entry(4, tex_format),                  // dye_out
+                    bgl_texture_3d_entry(5, wgpu::ShaderStages::COMPUTE), // obs_in
+                    bgl_storage_3d_entry(6, tex_format),                  // obs_out
                 ],
             });
-
-        let splat_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("splat_pipeline_layout"),
-                bind_group_layouts: &[&splat_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let paint_obstacles_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("paint_obstacles_pipeline"),
-                layout: Some(&splat_pipeline_layout),
-                module: &splat_shader,
-                entry_point: Some("paint_obstacles"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        // Separate entrypoints because `velocity` (e.g. 512x512) and `dye` (e.g. 1024x1024)
-        // can have different grid resolutions and workgroup dispatch counts.
-        let splat_vel_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("splat_vel_pipeline"),
-            layout: Some(&splat_pipeline_layout),
-            module: &splat_shader,
-            entry_point: Some("splat_velocity"),
-            compilation_options: Default::default(),
-            cache: None,
+        let splat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("splat_pipeline_layout"),
+            bind_group_layouts: &[&splat_bind_group_layout],
+            push_constant_ranges: &[],
         });
+        let paint_obstacles_pipeline = create_compute_pipeline(
+            device,
+            &splat_layout,
+            &splat_shader,
+            "paint_obstacles_pipeline",
+            "paint_obstacles",
+        );
+        let splat_vel_pipeline = create_compute_pipeline(
+            device,
+            &splat_layout,
+            &splat_shader,
+            "splat_vel_pipeline",
+            "splat_velocity",
+        );
+        let splat_dye_pipeline = create_compute_pipeline(
+            device,
+            &splat_layout,
+            &splat_shader,
+            "splat_dye_pipeline",
+            "splat_dye",
+        );
 
-        let splat_dye_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("splat_dye_pipeline"),
-            layout: Some(&splat_pipeline_layout),
-            module: &splat_shader,
-            entry_point: Some("splat_dye"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        // --- Semi-Lagrangian & MacCormack Advection Compute Pipelines ---
+        // --- 2. Advection & Drift-Flux Compute Pipelines (`advect.wgsl`, `drift_flux.wgsl`) ---
         let advect_shader =
             create_shader_with_common(device, "advect_shader", include_str!("shaders/advect.wgsl"));
-
+        let drift_flux_shader = create_shader_with_common(
+            device,
+            "drift_flux_shader",
+            include_str!("shaders/drift_flux.wgsl"),
+        );
         let advect_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("advect_bgl"),
                 entries: &[
-                    // @binding(0): Uniform parameters (`SimParams`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // @binding(1): Advecting velocity field (`vel_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(2): Quantity being advected (`source_in`, either velocity or dye)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(3): Write-only output storage texture (`field_out`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
-                    // @binding(4): Forward-advected predictor field (`phi_hat_in`) for MacCormack correction
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(5): Solid obstacles mask (`obs_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::COMPUTE), // vel_in
+                    bgl_texture_3d_entry(2, wgpu::ShaderStages::COMPUTE), // source_in
+                    bgl_storage_3d_entry(3, tex_format),                  // field_out
+                    bgl_texture_3d_entry(4, wgpu::ShaderStages::COMPUTE), // phi_hat_in
+                    bgl_texture_3d_entry(5, wgpu::ShaderStages::COMPUTE), // obs_in
                 ],
             });
+        let advect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("advect_pipeline_layout"),
+            bind_group_layouts: &[&advect_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let advect_vel_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &advect_shader,
+            "advect_vel_pipeline",
+            "advect_velocity",
+        );
+        let advect_dye_pred_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &advect_shader,
+            "advect_dye_pred_pipeline",
+            "advect_dye_predictor",
+        );
+        let advect_dye_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &advect_shader,
+            "advect_dye_pipeline",
+            "advect_dye",
+        );
+        let maccormack_dye_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &advect_shader,
+            "maccormack_dye_pipeline",
+            "maccormack_dye",
+        );
+        let drift_flux_dye_pipeline = create_compute_pipeline(
+            device,
+            &advect_layout,
+            &drift_flux_shader,
+            "drift_flux_dye_pipeline",
+            "drift_flux_dye",
+        );
 
-        let advect_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("advect_pipeline_layout"),
-                bind_group_layouts: &[&advect_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let advect_vel_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("advect_vel_pipeline"),
-                layout: Some(&advect_pipeline_layout),
-                module: &advect_shader,
-                entry_point: Some("advect_velocity"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        let advect_dye_pred_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("advect_dye_pred_pipeline"),
-                layout: Some(&advect_pipeline_layout),
-                module: &advect_shader,
-                entry_point: Some("advect_dye_predictor"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        let advect_dye_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("advect_dye_pipeline"),
-                layout: Some(&advect_pipeline_layout),
-                module: &advect_shader,
-                entry_point: Some("advect_dye"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        let maccormack_dye_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("maccormack_dye_pipeline"),
-                layout: Some(&advect_pipeline_layout),
-                module: &advect_shader,
-                entry_point: Some("maccormack_dye"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        let drift_flux_dye_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("drift_flux_dye_pipeline"),
-                layout: Some(&advect_pipeline_layout),
-                module: &advect_shader,
-                entry_point: Some("drift_flux_dye"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        // --- Divergence Compute Pipeline ---
-        // Computes $\nabla \cdot \mathbf{u}^*$ from `velocity.read` into `divergence`.
+        // --- 3. Velocity Divergence Pipeline (`divergence.wgsl`) ---
         let divergence_shader = create_shader_with_common(
             device,
             "divergence_shader",
             include_str!("shaders/divergence.wgsl"),
         );
-
         let divergence_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("divergence_bgl"),
                 entries: &[
-                    // @binding(0): Uniform parameters (`SimParams`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // @binding(1): Input velocity texture (`vel_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(2): Output divergence storage texture (`div_out`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
-                    // @binding(3): Solid obstacles mask (`obs_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::COMPUTE), // vel_in
+                    bgl_storage_3d_entry(2, tex_format),                  // div_out
+                    bgl_texture_3d_entry(3, wgpu::ShaderStages::COMPUTE), // obs_in
                 ],
             });
+        let divergence_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("divergence_pipeline_layout"),
+            bind_group_layouts: &[&divergence_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let divergence_pipeline = create_compute_pipeline(
+            device,
+            &divergence_layout,
+            &divergence_shader,
+            "divergence_pipeline",
+            "main",
+        );
 
-        let divergence_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("divergence_pipeline_layout"),
-                bind_group_layouts: &[&divergence_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let divergence_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("divergence_pipeline"),
-                layout: Some(&divergence_pipeline_layout),
-                module: &divergence_shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-
-        // --- Buoyancy, Vorticity, Jacobi Pressure Solver & Pressure Projection Pipelines ---
-        // `buoyancy.wgsl`, `vorticity.wgsl`, `jacobi.wgsl`, and `project.wgsl` all take `SimParams` (@binding(0)),
-        // two sampled input textures (@binding(1), @binding(2)), one storage output texture (@binding(3)),
-        // and the obstacle mask (@binding(4)), so they share `pressure_project_bind_group_layout`.
+        // --- 4. Buoyancy, Vorticity, Poisson Pressure (SOR/Jacobi) & Projection Pipelines ---
         let buoyancy_shader = create_shader_with_common(
             device,
             "buoyancy_shader",
@@ -535,220 +423,68 @@ impl FluidSolver {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pressure_project_bgl"),
                 entries: &[
-                    // @binding(0): Uniform parameters (`SimParams`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // @binding(1): First input texture (`pressure_in` for Jacobi, `vel_in` for Project/Vorticity)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(2): Second input texture (`div_in` for Jacobi, `pressure_in` for Project, `curl_in` for Vorticity)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(3): Storage output texture (`pressure_out` for Jacobi, `vel_out` for Project/Vorticity, `curl_out` for Curl)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                        },
-                        count: None,
-                    },
-                    // @binding(4): Solid obstacles mask (`obs_in`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::COMPUTE), // input_a
+                    bgl_texture_3d_entry(2, wgpu::ShaderStages::COMPUTE), // input_b
+                    bgl_storage_3d_entry(3, tex_format),                  // output
+                    bgl_texture_3d_entry(4, wgpu::ShaderStages::COMPUTE), // obs_in
                 ],
             });
-
-        let pressure_project_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pressure_project_pipeline_layout"),
-                bind_group_layouts: &[&pressure_project_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let buoyancy_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("buoyancy_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &buoyancy_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
+        let pp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pressure_project_pipeline_layout"),
+            bind_group_layouts: &[&pressure_project_bind_group_layout],
+            push_constant_ranges: &[],
         });
+        let buoyancy_pipeline =
+            create_compute_pipeline(device, &pp_layout, &buoyancy_shader, "buoyancy", "main");
+        let curl_pipeline = create_compute_pipeline(
+            device,
+            &pp_layout,
+            &vorticity_shader,
+            "curl",
+            "compute_curl",
+        );
+        let vorticity_pipeline = create_compute_pipeline(
+            device,
+            &pp_layout,
+            &vorticity_shader,
+            "vorticity",
+            "apply_vorticity",
+        );
+        let jacobi_pipeline =
+            create_compute_pipeline(device, &pp_layout, &jacobi_shader, "jacobi", "main");
+        let sor_red_pipeline = create_compute_pipeline(
+            device,
+            &pp_layout,
+            &jacobi_shader,
+            "sor_red",
+            "sor_red_main",
+        );
+        let sor_black_pipeline = create_compute_pipeline(
+            device,
+            &pp_layout,
+            &jacobi_shader,
+            "sor_black",
+            "sor_black_main",
+        );
+        let project_pipeline =
+            create_compute_pipeline(device, &pp_layout, &project_shader, "project", "main");
 
-        let curl_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("curl_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &vorticity_shader,
-            entry_point: Some("compute_curl"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let vorticity_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("vorticity_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &vorticity_shader,
-            entry_point: Some("apply_vorticity"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let jacobi_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("jacobi_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &jacobi_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let sor_red_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("sor_red_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &jacobi_shader,
-            entry_point: Some("sor_red_main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let sor_black_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("sor_black_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &jacobi_shader,
-            entry_point: Some("sor_black_main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let project_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("project_pipeline"),
-            layout: Some(&pressure_project_pipeline_layout),
-            module: &project_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        // --- Fullscreen Render Pipeline ---
-        // Visualizes either the artistic dye field or debug fields onto the window surface.
-        let render_shader =
-            create_shader_with_common(device, "render_shader", include_str!("shaders/render.wgsl"));
+        // --- 5. Fullscreen 2D & 3D Raymarched Render Pipeline (`render_3d.wgsl` + `render.wgsl`) ---
+        let render_source = format!("{RENDER_3D_WGSL}\n{}", include_str!("shaders/render.wgsl"));
+        let render_shader = create_shader_with_common(device, "render_shader", &render_source);
 
         let render_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("render_bgl"),
                 entries: &[
-                    // @binding(0): Uniform parameters (`SimParams`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // @binding(1): Current dye texture (`dye.read`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(2): Current velocity texture (`velocity.read`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(3): Current pressure texture (`pressure.read`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(4): Velocity divergence texture (`divergence`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(5): Scalar 2D/3D curl / vorticity texture (`curl`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // @binding(6): Solid obstacles mask & surface normals (`obstacles.read`)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::FRAGMENT), // dye_tex
+                    bgl_texture_3d_entry(2, wgpu::ShaderStages::FRAGMENT), // vel_tex
+                    bgl_texture_3d_entry(3, wgpu::ShaderStages::FRAGMENT), // pressure_tex
+                    bgl_texture_3d_entry(4, wgpu::ShaderStages::FRAGMENT), // div_tex
+                    bgl_texture_3d_entry(5, wgpu::ShaderStages::FRAGMENT), // curl_tex
+                    bgl_texture_3d_entry(6, wgpu::ShaderStages::FRAGMENT), // obs_tex
                 ],
             });
 
@@ -810,46 +546,10 @@ impl FluidSolver {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particles_compute_bgl"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D3,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
+                    bgl_uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                    bgl_texture_3d_entry(1, wgpu::ShaderStages::COMPUTE), // vel_tex
+                    bgl_texture_3d_entry(2, wgpu::ShaderStages::COMPUTE), // dye_tex
+                    bgl_texture_3d_entry(3, wgpu::ShaderStages::COMPUTE), // obs_tex
                     wgpu::BindGroupLayoutEntry {
                         binding: 4,
                         visibility: wgpu::ShaderStages::COMPUTE,
@@ -870,29 +570,18 @@ impl FluidSolver {
                 push_constant_ranges: &[],
             });
 
-        let particles_compute_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("particles_compute_pipeline"),
-                layout: Some(&particles_compute_layout),
-                module: &particles_shader,
-                entry_point: Some("step_particles"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let particles_compute_pipeline = create_compute_pipeline(
+            device,
+            &particles_compute_layout,
+            &particles_shader,
+            "particles_compute_pipeline",
+            "step_particles",
+        );
 
         let particles_render_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particles_render_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
+                entries: &[bgl_uniform_entry(0, wgpu::ShaderStages::VERTEX)],
             });
 
         let particles_render_layout =
@@ -1072,10 +761,134 @@ impl FluidSolver {
         self.scratch_dye.clear(queue, 16);
     }
 
+    /// Helper that creates a [`wgpu::BindGroup`] matching `splat_bind_group_layout`.
+    fn create_splat_bg(&self, device: &wgpu::Device, label: &str) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.splat_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.obstacles.write.view),
+                },
+            ],
+        })
+    }
+
+    /// Helper that creates a [`wgpu::BindGroup`] matching `advect_bind_group_layout`.
+    fn create_advect_bg(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        source_in: &wgpu::TextureView,
+        field_out: &wgpu::TextureView,
+        phi_hat_in: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.advect_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(source_in),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(field_out),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(phi_hat_in),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                },
+            ],
+        })
+    }
+
+    /// Helper that creates a [`wgpu::BindGroup`] matching `pressure_project_bind_group_layout`.
+    fn create_pp_bg(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        in_a: &wgpu::TextureView,
+        in_b: &wgpu::TextureView,
+        out_tex: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.pressure_project_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(in_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(in_b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(out_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                },
+            ],
+        })
+    }
+
     /// Advances the fluid simulation by one timestep on the GPU.
     ///
-    /// Uploads the latest [`Self::params`] to the uniform buffer and records compute shader
-    /// dispatches into `encoder`. No GPU-to-CPU readbacks occur here.
+    /// Executes the 8 operator-splitting Navier-Stokes passes in sequence:
+    /// 1. Boundary / Obstacle Painting (`paint_obstacles`) & Splat/Source Inflow (`splat_velocity`, `splat_dye`)
+    /// 2. Boussinesq Buoyancy & Boycott Convection (`buoyancy.wgsl`)
+    /// 3. Vorticity Confinement (`compute_curl` + `apply_vorticity`)
+    /// 4. Velocity Self-Advection & Bingham/Newtonian Viscosity (`advect_velocity`)
+    /// 5. Velocity Divergence ($\nabla \cdot \mathbf{u}^*$)
+    /// 6. Iterative Poisson Pressure Solver ($\nabla^2 p = \nabla \cdot \mathbf{u}^*$ via Red-Black SOR or Jacobi)
+    ///    followed by Pressure Gradient Projection ($\mathbf{u}^{n+1} = \mathbf{u}^* - \nabla p$)
+    /// 7. High-Resolution Dye Advection (MacCormack or Semi-Lagrangian) + Finite-Volume Drift-Flux (`drift_flux_dye`)
+    /// 8. Sub-Grid Lagrangian GPU Tracer Particles (`step_particles`)
     pub fn step(
         &mut self,
         device: &wgpu::Device,
@@ -1084,116 +897,47 @@ impl FluidSolver {
     ) {
         self.params.enable_obstacles = u32::from(self.enable_obstacles);
         self.params.frame_counter = self.params.frame_counter.wrapping_add(1);
-        // Upload the updated uniform struct to the GPU before compute passes run.
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
 
-        let sim_wg_x = self.velocity.width.div_ceil(8);
-        let sim_wg_y = self.velocity.height.div_ceil(8);
-        let sim_wg_z = self.velocity.depth.max(1);
-        let dye_wg_x = self.dye.width.div_ceil(8);
-        let dye_wg_y = self.dye.height.div_ceil(8);
-        let dye_wg_z = self.dye.depth.max(1);
+        let sim_wg = (
+            self.velocity.width.div_ceil(8),
+            self.velocity.height.div_ceil(8),
+            self.velocity.depth.max(1),
+        );
+        let dye_wg = (
+            self.dye.width.div_ceil(8),
+            self.dye.height.div_ceil(8),
+            self.dye.depth.max(1),
+        );
 
-        // Pass 1a: Paint or erase solid obstacles if the user is dragging in obstacle brush mode.
+        // Pass 1a: Paint or erase solid obstacles/sources/drains if dragging with a boundary tool.
         if self.params.splat_active != 0 && self.params.obstacle_brush_mode != 0 {
-            let paint_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("paint_obstacles_bg"),
-                layout: &self.splat_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.write.view),
-                    },
-                ],
-            });
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("paint_obstacles_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.paint_obstacles_pipeline);
-                cpass.set_bind_group(0, &paint_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-            }
+            let paint_bg = self.create_splat_bg(device, "paint_obstacles_bg");
+            dispatch_compute_pass(
+                encoder,
+                "paint_obstacles_pass",
+                &self.paint_obstacles_pipeline,
+                &paint_bg,
+                sim_wg,
+            );
             self.obstacles.swap();
         }
 
-        // Pass 1b: Splat / Source Inflow / Drain Absorption / Foam Accretion pass.
+        // Pass 1b: Splat / Source Inflow / Drain Absorption / River Wake Foam pass.
         {
-            let splat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("splat_bg"),
-                layout: &self.splat_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.write.view),
-                    },
-                ],
+            let splat_bg = self.create_splat_bg(device, "splat_bg");
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("splat_pass"),
+                timestamp_writes: None,
             });
+            cpass.set_pipeline(&self.splat_vel_pipeline);
+            cpass.set_bind_group(0, &splat_bg, &[]);
+            cpass.dispatch_workgroups(sim_wg.0, sim_wg.1, sim_wg.2);
 
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("splat_pass"),
-                    timestamp_writes: None,
-                });
-
-                cpass.set_pipeline(&self.splat_vel_pipeline);
-                cpass.set_bind_group(0, &splat_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-
-                cpass.set_pipeline(&self.splat_dye_pipeline);
-                cpass.set_bind_group(0, &splat_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
-            }
+            cpass.set_pipeline(&self.splat_dye_pipeline);
+            cpass.set_bind_group(0, &splat_bg, &[]);
+            cpass.dispatch_workgroups(dye_wg.0, dye_wg.1, dye_wg.2);
+            drop(cpass);
 
             self.velocity.swap();
             self.dye.swap();
@@ -1206,167 +950,76 @@ impl FluidSolver {
                 || self.params.buoyancy_beta.abs() > 1e-4
                 || self.params.ambient_density > 1e-4)
         {
-            let buoyancy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("buoyancy_bg"),
-                layout: &self.pressure_project_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                ],
-            });
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("buoyancy_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.buoyancy_pipeline);
-                cpass.set_bind_group(0, &buoyancy_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-            }
+            let buoyancy_bg = self.create_pp_bg(
+                device,
+                "buoyancy_bg",
+                &self.velocity.read.view,
+                &self.dye.read.view,
+                &self.velocity.write.view,
+            );
+            dispatch_compute_pass(
+                encoder,
+                "buoyancy_pass",
+                &self.buoyancy_pipeline,
+                &buoyancy_bg,
+                sim_wg,
+            );
             self.velocity.swap();
         }
 
         // Pass 2: Vorticity Confinement (`compute_curl` + `apply_vorticity`).
         if self.enable_vorticity_confinement || self.params.display_mode == DisplayMode::Curl as u32
         {
-            let curl_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("curl_bg"),
-                layout: &self.pressure_project_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.curl.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                ],
-            });
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("compute_curl_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.curl_pipeline);
-                cpass.set_bind_group(0, &curl_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-            }
+            let curl_bg = self.create_pp_bg(
+                device,
+                "curl_bg",
+                &self.velocity.read.view,
+                &self.velocity.read.view,
+                &self.curl.view,
+            );
+            dispatch_compute_pass(
+                encoder,
+                "compute_curl_pass",
+                &self.curl_pipeline,
+                &curl_bg,
+                sim_wg,
+            );
 
             if self.enable_vorticity_confinement && self.params.vorticity_strength > 0.0 {
-                let vort_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("vorticity_bg"),
-                    layout: &self.pressure_project_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.curl.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                        },
-                    ],
-                });
-
-                {
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("apply_vorticity_pass"),
-                        timestamp_writes: None,
-                    });
-                    cpass.set_pipeline(&self.vorticity_pipeline);
-                    cpass.set_bind_group(0, &vort_bg, &[]);
-                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-                }
+                let vort_bg = self.create_pp_bg(
+                    device,
+                    "vorticity_bg",
+                    &self.velocity.read.view,
+                    &self.curl.view,
+                    &self.velocity.write.view,
+                );
+                dispatch_compute_pass(
+                    encoder,
+                    "apply_vorticity_pass",
+                    &self.vorticity_pipeline,
+                    &vort_bg,
+                    sim_wg,
+                );
                 self.velocity.swap();
             }
         }
 
         // Pass 3: Velocity Self-Advection + Kinematic & Bingham Yield-Stress Viscosity.
         if self.enable_velocity_advection {
-            let advect_vel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("advect_vel_bg"),
-                layout: &self.advect_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                ],
-            });
-
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("advect_vel_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.advect_vel_pipeline);
-            cpass.set_bind_group(0, &advect_vel_bg, &[]);
-            cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-            drop(cpass);
+            let advect_vel_bg = self.create_advect_bg(
+                device,
+                "advect_vel_bg",
+                &self.velocity.read.view,
+                &self.velocity.write.view,
+                &self.dye.read.view,
+            );
+            dispatch_compute_pass(
+                encoder,
+                "advect_vel_pass",
+                &self.advect_vel_pipeline,
+                &advect_vel_bg,
+                sim_wg,
+            );
             self.velocity.swap();
         }
 
@@ -1382,140 +1035,54 @@ impl FluidSolver {
                 let sweeps = self.jacobi_iterations.div_ceil(2);
                 for _ in 0..sweeps {
                     for pipeline in [&self.sor_red_pipeline, &self.sor_black_pipeline] {
-                        let sor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("sor_bg"),
-                            layout: &self.pressure_project_bind_group_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: self.params_buffer.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &self.pressure.read.view,
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &self.divergence.view,
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &self.pressure.write.view,
-                                    ),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 4,
-                                    resource: wgpu::BindingResource::TextureView(
-                                        &self.obstacles.read.view,
-                                    ),
-                                },
-                            ],
-                        });
-
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("sor_pass"),
-                            timestamp_writes: None,
-                        });
-                        cpass.set_pipeline(pipeline);
-                        cpass.set_bind_group(0, &sor_bg, &[]);
-                        cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-                        drop(cpass);
+                        let sor_bg = self.create_pp_bg(
+                            device,
+                            "sor_bg",
+                            &self.pressure.read.view,
+                            &self.divergence.view,
+                            &self.pressure.write.view,
+                        );
+                        dispatch_compute_pass(encoder, "sor_pass", pipeline, &sor_bg, sim_wg);
                         self.pressure.swap();
                     }
                 }
             } else {
                 for _ in 0..self.jacobi_iterations {
-                    let jacobi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("jacobi_bg"),
-                        layout: &self.pressure_project_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.params_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.pressure.read.view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&self.divergence.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.pressure.write.view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.obstacles.read.view,
-                                ),
-                            },
-                        ],
-                    });
-
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("jacobi_pass"),
-                        timestamp_writes: None,
-                    });
-                    cpass.set_pipeline(&self.jacobi_pipeline);
-                    cpass.set_bind_group(0, &jacobi_bg, &[]);
-                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-                    drop(cpass);
+                    let jacobi_bg = self.create_pp_bg(
+                        device,
+                        "jacobi_bg",
+                        &self.pressure.read.view,
+                        &self.divergence.view,
+                        &self.pressure.write.view,
+                    );
+                    dispatch_compute_pass(
+                        encoder,
+                        "jacobi_pass",
+                        &self.jacobi_pipeline,
+                        &jacobi_bg,
+                        sim_wg,
+                    );
                     self.pressure.swap();
                 }
             }
 
-            let project_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("project_bg"),
-                layout: &self.pressure_project_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.params_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.pressure.read.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.write.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                    },
-                ],
-            });
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("project_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.project_pipeline);
-                cpass.set_bind_group(0, &project_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
-            }
+            let project_bg = self.create_pp_bg(
+                device,
+                "project_bg",
+                &self.velocity.read.view,
+                &self.pressure.read.view,
+                &self.velocity.write.view,
+            );
+            dispatch_compute_pass(
+                encoder,
+                "project_pass",
+                &self.project_pipeline,
+                &project_bg,
+                sim_wg,
+            );
             self.velocity.swap();
         }
 
-        // When the user selects the `Divergence` debug view, compute $\nabla \cdot \mathbf{u}$
-        // on the final velocity field so they can inspect incompressibility.
         if self.params.display_mode == DisplayMode::Divergence as u32 {
             self.dispatch_divergence(device, encoder, "divergence_post_project_pass");
         }
@@ -1523,67 +1090,20 @@ impl FluidSolver {
         // Pass 7: High-Resolution Dye Advection (`dye.read` advected along `velocity.read`).
         if self.enable_dye_advection {
             if self.enable_maccormack_advection {
-                let pred_dye_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("pred_dye_bg"),
-                    layout: &self.advect_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.scratch_dye.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                        },
-                    ],
-                });
-
-                let corr_dye_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("corr_dye_bg"),
-                    layout: &self.advect_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.scratch_dye.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                        },
-                    ],
-                });
+                let pred_dye_bg = self.create_advect_bg(
+                    device,
+                    "pred_dye_bg",
+                    &self.dye.read.view,
+                    &self.scratch_dye.view,
+                    &self.dye.read.view,
+                );
+                let corr_dye_bg = self.create_advect_bg(
+                    device,
+                    "corr_dye_bg",
+                    &self.dye.read.view,
+                    &self.dye.write.view,
+                    &self.scratch_dye.view,
+                );
 
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("maccormack_dye_pass"),
@@ -1591,98 +1111,46 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.advect_dye_pred_pipeline);
                 cpass.set_bind_group(0, &pred_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
+                cpass.dispatch_workgroups(dye_wg.0, dye_wg.1, dye_wg.2);
 
                 cpass.set_pipeline(&self.maccormack_dye_pipeline);
                 cpass.set_bind_group(0, &corr_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
+                cpass.dispatch_workgroups(dye_wg.0, dye_wg.1, dye_wg.2);
             } else {
-                let advect_dye_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("advect_dye_bg"),
-                    layout: &self.advect_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                        },
-                    ],
-                });
-
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("advect_dye_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.advect_dye_pipeline);
-                cpass.set_bind_group(0, &advect_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
+                let advect_dye_bg = self.create_advect_bg(
+                    device,
+                    "advect_dye_bg",
+                    &self.dye.read.view,
+                    &self.dye.write.view,
+                    &self.dye.read.view,
+                );
+                dispatch_compute_pass(
+                    encoder,
+                    "advect_dye_pass",
+                    &self.advect_dye_pipeline,
+                    &advect_dye_bg,
+                    dye_wg,
+                );
             }
             self.dye.swap();
 
+            // Pass 7b: Conservative Finite-Volume Richardson-Zaki Drift-Flux & Capillary Drainage.
             if self.params.bubble_slip_velocity > 0.0 {
                 for _ in 0..2 {
-                    let drift_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("drift_flux_bg"),
-                        layout: &self.advect_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.params_buffer.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.velocity.read.view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 5,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.obstacles.read.view,
-                                ),
-                            },
-                        ],
-                    });
-
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("drift_flux_dye_pass"),
-                        timestamp_writes: None,
-                    });
-                    cpass.set_pipeline(&self.drift_flux_dye_pipeline);
-                    cpass.set_bind_group(0, &drift_bg, &[]);
-                    cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
-                    drop(cpass);
+                    let drift_bg = self.create_advect_bg(
+                        device,
+                        "drift_flux_bg",
+                        &self.dye.read.view,
+                        &self.dye.write.view,
+                        &self.dye.read.view,
+                    );
+                    dispatch_compute_pass(
+                        encoder,
+                        "drift_flux_dye_pass",
+                        &self.drift_flux_dye_pipeline,
+                        &drift_bg,
+                        dye_wg,
+                    );
                     self.dye.swap();
                 }
             }

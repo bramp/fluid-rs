@@ -11,10 +11,12 @@
 //! - [`app`]: Bridges the [`winit`] window/input event loop with [`egui`] UI controls and the GPU frame lifecycle.
 
 mod app;
+mod camera;
 mod gpu_context;
 mod ping_pong;
 mod scenarios;
 mod solver;
+mod ui;
 mod uniforms;
 
 use anyhow::Result;
