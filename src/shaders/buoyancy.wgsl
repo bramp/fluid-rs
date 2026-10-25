@@ -22,16 +22,16 @@
 //    optional Rayleigh-Bénard background thermal circulation (`ambient_density`).
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var vel_in: texture_2d<f32>;
-@group(0) @binding(2) var dye_in: texture_2d<f32>;
-@group(0) @binding(3) var vel_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(4) var obs_in: texture_2d<f32>;
+@group(0) @binding(1) var vel_in: texture_3d<f32>;
+@group(0) @binding(2) var dye_in: texture_3d<f32>;
+@group(0) @binding(3) var vel_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(4) var obs_in: texture_3d<f32>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<i32>(params.sim_size);
-    let coords = vec2<i32>(id.xy);
-    if coords.x >= dims.x || coords.y >= dims.y {
+    let dims = vec3<i32>(sim_dims());
+    let coords = vec3<i32>(id);
+    if coords.x >= dims.x || coords.y >= dims.y || coords.z >= dims.z {
         return;
     }
 
@@ -40,31 +40,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let uv = texel_to_uv(coords, params.inv_sim_size);
-    var vel = textureLoad(vel_in, coords, 0).xy;
-    let dye = bilerp(dye_in, uv, params.dye_size);
+    let uvw = texel_to_uvw(coords, inv_sim_dims());
+    var vel = textureLoad(vel_in, coords, 0).xyz;
+    let dye = trilerp(dye_in, uvw, dye_dims());
 
     if params.bubble_slip_velocity > 0.0 {
         let phi_local = clamp(dye.a, 0.0, 1.0);
 
         // Inside jammed viscoplastic foam ($\phi > 0.62$), buoyancy is balanced by the top cap/interface.
-        if phi_local > 0.65 {
-            textureStore(vel_out, coords, vec4<f32>(vel, 0.0, 1.0));
+        if max(phi_local, dye.r) > 0.62 {
+            textureStore(vel_out, coords, vec4<f32>(vel, 1.0));
             return;
         }
 
-        // Compute the horizontal cross-sectional mean $\bar{\phi}(y)$ across all open fluid cells
-        // at height `uv.y` (ignoring solid obstacle cells and jammed foam cells).
+        // Compute the horizontal cross-sectional mean $\bar{\phi}(y)$ across open fluid voxels at height `uvw.y`.
         var phi_sum = 0.0;
         var fluid_weight = 0.0;
-        let num_samples = 15;
+        let num_samples = 11;
         for (var i = 0; i < num_samples; i = i + 1) {
             let sample_u = (f32(i) + 0.5) / f32(num_samples);
-            let sample_uv = vec2<f32>(sample_u, uv.y);
-            let sample_obs = bilerp(obs_in, sample_uv, params.sim_size);
+            let sample_uvw = vec3<f32>(sample_u, uvw.y, uvw.z);
+            let sample_obs = trilerp(obs_in, sample_uvw, sim_dims());
             if !is_obstacle_solid(sample_obs) {
-                let s_phi = clamp(bilerp(dye_in, sample_uv, params.dye_size).a, 0.0, 1.0);
-                if s_phi <= 0.65 {
+                let s_dye = trilerp(dye_in, sample_uvw, dye_dims());
+                let s_phi = clamp(s_dye.a, 0.0, 1.0);
+                if max(s_phi, s_dye.r) <= 0.62 {
                     phi_sum += s_phi;
                     fluid_weight += 1.0;
                 }
@@ -88,13 +88,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         vel.y += params.dt * net_dye_force;
 
         if params.ambient_density > 0.001 {
-            let rx = (uv.x - 0.5) * 2.0;
-            let vertical_env = smoothstep(0.05, 0.25, uv.y) * (1.0 - smoothstep(0.75, 0.95, uv.y));
-            let thermal_fy = (3.0 * rx * rx - 1.0) * vertical_env * params.ambient_density * 24.0;
-            let thermal_fx = -rx * (1.0 - rx * rx) * (0.5 - uv.y) * params.ambient_density * 32.0;
-            vel += params.dt * vec2<f32>(thermal_fx, thermal_fy);
+            let rx = (uvw.x - 0.5) * 2.0;
+            let rz = select(0.0, (uvw.z - 0.5) * 2.0, is_3d_mode());
+            let r_sq = clamp(rx * rx + rz * rz, 0.0, 1.0);
+            let vertical_env = smoothstep(0.05, 0.25, uvw.y) * (1.0 - smoothstep(0.75, 0.95, uvw.y));
+            let thermal_fy = (3.0 * r_sq - 1.0) * vertical_env * params.ambient_density * 24.0;
+            let thermal_fx = -rx * (1.0 - r_sq) * (0.5 - uvw.y) * params.ambient_density * 32.0;
+            let thermal_fz = -rz * (1.0 - r_sq) * (0.5 - uvw.y) * params.ambient_density * 32.0;
+            vel += params.dt * vec3<f32>(thermal_fx, thermal_fy, thermal_fz);
         }
     }
 
-    textureStore(vel_out, coords, vec4<f32>(vel, 0.0, 1.0));
+    textureStore(vel_out, coords, vec4<f32>(vel, 1.0));
 }

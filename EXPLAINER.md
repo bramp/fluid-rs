@@ -276,6 +276,14 @@ When you pour steamed milk into dark espresso, the transition isn't a linear RGB
 1. **Exponential Absorption & Subsurface Scattering**: Thin filaments of milk ($m \in (0, 0.3)$) suspended in dark coffee preferentially scatter warm amber/red wavelengths before light is absorbed by the espresso, producing a rich **golden caramel halo** (`caramel_mid`) around every white cream ribbon (`cream_white`). We model this with a two-stage Beer-Lambert exponential curve ($1 - e^{-k m}$).
 2. **Gradient Specular Rim Lighting**: By taking finite differences of the milk concentration $\nabla m = (\partial_x m, \partial_y m)$ across neighboring `1024×1024` (or `2048×2048`) dye texels, we construct a surface normal $\mathbf{n} = \text{normalize}(-3.5\,\nabla m, 1.0)$ and apply Blinn-Phong specular highlights along the curling edges.
 
+### Unified 3D Volumetric Raymarching & `webgpu-water` Free-Surface Caustics (`render_3d_volume` & `render_3d_water_pool`)
+All simulation textures (`velocity`, `dye`, `pressure`, `divergence`, `curl`, `obstacles`) are allocated as `wgpu::TextureDimension::D3` (`texture_3d<f32>`):
+- In **2D Classic Mode**, `depth = 1` (`512×512×1` physics / `1024×1024×1` dye).
+- In **3D Volumetric Mode**, `depth > 1` (`64×64×64` physics / `128×128×128` dye), so the exact same compute shaders solve the 3D Navier-Stokes equations (6-neighbor 3D Poisson SOR, 3D curl $\nabla \times \mathbf{u}$, 3D trilinear advection, and 3D axisymmetric vessels).
+- When `is_3d_mode()` is active, [`render.wgsl`](./src/shaders/render.wgsl) casts camera rays from an interactive 3D orbit camera (**Right-Drag** to orbit, **Scroll** to zoom) through the `[-0.5, 0.5]^3` bounding volume:
+  - **1. Milk in Coffee (3D Mug)** & **3. The Guinness Pour (3D Pint Glass)**: Evaluates front-to-back volumetric Beer-Lambert integration ($\Delta T = \exp(-\sigma \Delta s)$) with Schlick dielectric glass Fresnel reflections.
+  - **2. River with Rocks (`webgpu-water` 3D Pool)**: Intersects rays with a dynamic free-surface wave heightfield coupled to the hydrodynamic pressure and velocity wake fields, refracts rays (`refract(rd, n, 1.0 / 1.333)`) into the 3D water column, renders turbulent whitewater surface bubbles/foam (`dye.a`) entrained in boulder wakes, and projects directional sunlight caustics ($\propto 1 - \alpha \nabla^2 h$) onto the tiled riverbed floor!
+
 ---
 
 ## 9. Hands-On Experiments to Try in `fluid-rs`

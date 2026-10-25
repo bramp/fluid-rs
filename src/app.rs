@@ -5,11 +5,11 @@
 //! 2. [`egui`]: Builds the left-hand control panel and computes the remaining canvas rectangle.
 //! 3. [`FluidSolver`]: Steps the GPU compute simulation and renders the fluid into the canvas viewport.
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
@@ -18,13 +18,17 @@ use crate::scenarios::{ScenarioMode, apply_scenario};
 use crate::solver::{FluidSolver, MAX_PARTICLES};
 use crate::uniforms::{BrushTool, DisplayMode};
 
-/// Default resolution (`512x512`) for the physics grids (`velocity`, `pressure`, `divergence`).
-const SIM_RES: u32 = 512;
+/// Default resolution (`512x512x1`) for the 2D physics grids.
+const SIM_RES_2D: u32 = 512;
 
-/// Default resolution (`1024x1024`) for the visual dye grid.
-/// Decoupling dye resolution from physics resolution keeps pressure projection fast while
-/// preserving crisp pigment filaments.
-const DYE_RES: u32 = 1024;
+/// Default resolution (`1024x1024x1`) for the 2D visual dye grid.
+const DYE_RES_2D: u32 = 1024;
+
+/// Default resolution (`64x64x64`) for the 3D volumetric physics grids (`262,144` voxels).
+const SIM_RES_3D: u32 = 64;
+
+/// Default resolution (`128x128x128`) for the 3D volumetric dye grid (`2,097,152` voxels).
+const DYE_RES_3D: u32 = 128;
 
 /// Width in logical points of the docked `egui` control sidebar.
 const SIDE_PANEL_WIDTH: f32 = 300.0;
@@ -37,6 +41,8 @@ pub struct AppState {
     pub egui_state: egui_winit::State,
     pub egui_renderer: egui_wgpu::Renderer,
 
+    /// Whether the simulation is running in 3D Volumetric Mode (`true`, default) or 2D Classic Mode (`false`).
+    pub is_3d_mode: bool,
     /// Currently selected scenario preset (`MilkCoffee`, `RiverRocks`, `Guinness`, `Sandbox`).
     pub scenario_mode: ScenarioMode,
     /// Currently selected visualization mode in the UI.
@@ -45,7 +51,7 @@ pub struct AppState {
     pub brush_tool: BrushTool,
     /// Whether the simulation is currently paused (only advances when clicking "Step").
     pub paused: bool,
-    /// Toggles 32-bit float software bilinear interpolation vs. 8-bit GPU hardware sampler in `advect.wgsl`.
+    /// Toggles 32-bit float software bilinear/trilinear interpolation vs. 8-bit GPU hardware sampler in `advect.wgsl`.
     pub use_f32_bilerp: bool,
     /// Toggles on-screen visual overlays for Liquid Sources (green chevrons), Drains (amber grates), and the brush reticle.
     pub show_boundary_markers: bool,
@@ -58,7 +64,7 @@ pub struct AppState {
 
     /// Whether the left mouse button is currently pressed inside the fluid canvas.
     mouse_down: bool,
-    /// Whether the right mouse button is currently pressed (quick shortcut to paint rocks).
+    /// Whether the right mouse button is currently pressed (3D camera orbit in 3D mode, rock painting shortcut in 2D mode).
     right_mouse_down: bool,
     /// Latest cursor position in physical window pixels.
     last_cursor_pos: Option<winit::dpi::PhysicalPosition<f64>>,
@@ -69,24 +75,34 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Initializes the GPU context, fluid solver, and `egui` integration for `window`.
+    /// Initializes the GPU context, fluid solver (in 3D Volumetric Mode by default), and `egui` integration for `window`.
     ///
     /// # Errors
     ///
     /// Returns an error if [`GpuContext::new`] fails to initialize a compatible GPU device/surface.
     pub async fn new(window: Arc<Window>) -> anyhow::Result<Self> {
         let gpu = GpuContext::new(window.clone()).await?;
-        let solver = FluidSolver::new(
+        let mut solver = FluidSolver::new(
             &gpu.device,
             gpu.config.format,
-            SIM_RES,
-            SIM_RES,
-            DYE_RES,
-            DYE_RES,
+            SIM_RES_3D,
+            SIM_RES_3D,
+            SIM_RES_3D,
+            DYE_RES_3D,
+            DYE_RES_3D,
+            DYE_RES_3D,
         );
         solver.clear(&gpu.queue);
+        let display_mode = apply_scenario(
+            ScenarioMode::MilkCoffee,
+            &mut solver.params,
+            &solver.velocity,
+            &solver.dye,
+            &solver.pressure,
+            &solver.obstacles,
+            &gpu.queue,
+        );
 
-        // Initialize egui's core context, winit input translator, and wgpu render pass painter.
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -111,15 +127,16 @@ impl AppState {
             egui_ctx,
             egui_state,
             egui_renderer,
+            is_3d_mode: true,
             scenario_mode: ScenarioMode::MilkCoffee,
-            display_mode: DisplayMode::Dye,
+            display_mode,
             brush_tool: BrushTool::FluidAndDye,
             paused: false,
             use_f32_bilerp: true,
             show_boundary_markers: true,
             splat_color: [0.95, 0.72, 0.38],
-            splat_radius: 0.025,
-            splat_force: 15.0,
+            splat_radius: 0.045,
+            splat_force: 18.0,
             mouse_down: false,
             right_mouse_down: false,
             last_cursor_pos: None,
@@ -146,6 +163,57 @@ impl AppState {
         Some(Vec2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
     }
 
+    /// Projects a 2D viewport `uv` through the 3D orbit camera into normalized `[0, 1]^3` UVW volume coordinates.
+    fn screen_uv_to_volume_uvw(&self, uv: Vec2) -> Vec3 {
+        if !self.is_3d_mode {
+            return Vec3::new(uv.x, uv.y, 0.5);
+        }
+
+        let yaw = self.solver.params.camera_yaw;
+        let pitch = self.solver.params.camera_pitch;
+        let dist = self.solver.params.camera_distance.max(0.8);
+
+        let cam_dir = Vec3::new(
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            pitch.cos() * yaw.cos(),
+        );
+        let ro = cam_dir * dist;
+        let forward = (-ro).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward);
+
+        let ndc = Vec2::new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let fov_scale = 1.75;
+        let rd = (forward * fov_scale + right * ndc.x + up * ndc.y).normalize_or_zero();
+
+        // Intersect ray with the plane passing through the origin perpendicular to `forward`
+        // (`t = -ro.dot(forward) / rd.dot(forward)`), or with the horizontal water surface plane in RiverRocks mode!
+        let hit_p = if self.scenario_mode == ScenarioMode::RiverRocks && rd.y.abs() > 1e-3 {
+            let t_water = ((0.16 - ro.y) / rd.y).max(0.1);
+            ro + rd * t_water
+        } else {
+            let denom = rd.dot(forward).max(0.1);
+            let t_mid = -ro.dot(forward) / denom;
+            ro + rd * t_mid
+        };
+
+        if self.scenario_mode == ScenarioMode::RiverRocks {
+            // In 3D River Pool mode, map horizontal `(x, z)` to `(u, v)` and depth into `w`!
+            Vec3::new(
+                (hit_p.x + 0.5).clamp(0.02, 0.98),
+                (hit_p.z + 0.5).clamp(0.02, 0.98),
+                0.35,
+            )
+        } else {
+            Vec3::new(
+                (hit_p.x + 0.5).clamp(0.02, 0.98),
+                (0.5 - hit_p.y).clamp(0.02, 0.98),
+                (hit_p.z + 0.5).clamp(0.05, 0.95),
+            )
+        }
+    }
+
     /// Processes a single [`WindowEvent`] from `winit`.
     ///
     /// Events are first offered to `egui` (`on_window_event`); if `egui` consumes the event
@@ -167,20 +235,23 @@ impl AppState {
                         if let Some(pos) = self.last_cursor_pos
                             && let Some(uv) = self.cursor_to_canvas_uv(pos)
                         {
-                            self.last_mouse_uv = Some(uv);
-                            self.solver.params.splat_pos = [uv.x, uv.y];
+                            let uvw = self.screen_uv_to_volume_uvw(uv);
+                            let sim_uv = Vec2::new(uvw.x, uvw.y);
+                            self.last_mouse_uv = Some(sim_uv);
+                            self.solver.params.splat_pos = [sim_uv.x, sim_uv.y];
+                            self.solver.params.splat_pos_z = uvw.z;
                             self.solver.params.splat_vel =
                                 if self.brush_tool == BrushTool::FluidAndDye {
                                     [0.0, 0.0]
                                 } else {
-                                    [uv.x, uv.y]
+                                    [sim_uv.x, sim_uv.y]
                                 };
                             self.solver.params.splat_active = 1;
                         }
                     } else if state == ElementState::Released {
                         self.mouse_down = false;
                         self.last_mouse_uv = None;
-                        if !self.right_mouse_down {
+                        if !self.right_mouse_down || self.is_3d_mode {
                             self.solver.params.splat_active = 0;
                         }
                     }
@@ -192,9 +263,11 @@ impl AppState {
                             && let Some(uv) = self.cursor_to_canvas_uv(pos)
                         {
                             self.last_mouse_uv = Some(uv);
-                            self.solver.params.splat_pos = [uv.x, uv.y];
-                            self.solver.params.splat_vel = [uv.x, uv.y];
-                            self.solver.params.splat_active = 1;
+                            if !self.is_3d_mode {
+                                self.solver.params.splat_pos = [uv.x, uv.y];
+                                self.solver.params.splat_vel = [uv.x, uv.y];
+                                self.solver.params.splat_active = 1;
+                            }
                         }
                     } else if state == ElementState::Released {
                         self.right_mouse_down = false;
@@ -206,28 +279,48 @@ impl AppState {
                 }
                 _ => {}
             },
+            WindowEvent::MouseWheel { delta, .. } => {
+                if !egui_response.consumed && self.is_3d_mode {
+                    let scroll_y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.01,
+                    };
+                    self.solver.params.camera_distance =
+                        (self.solver.params.camera_distance - scroll_y * 0.12).clamp(0.85, 3.2);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_pos = Some(position);
-                if (self.mouse_down || self.right_mouse_down) && !egui_response.consumed {
+                if self.right_mouse_down && self.is_3d_mode && !egui_response.consumed {
                     if let Some(uv) = self.cursor_to_canvas_uv(position) {
                         let prev = self.last_mouse_uv.unwrap_or(uv);
-                        let is_obstacle_mode =
-                            self.right_mouse_down || self.brush_tool != BrushTool::FluidAndDye;
+                        let delta = uv - prev;
+                        self.last_mouse_uv = Some(uv);
+                        self.solver.params.camera_yaw -= delta.x * 3.5;
+                        self.solver.params.camera_pitch =
+                            (self.solver.params.camera_pitch + delta.y * 2.8).clamp(-1.35, 1.35);
+                    }
+                } else if (self.mouse_down || (self.right_mouse_down && !self.is_3d_mode))
+                    && !egui_response.consumed
+                {
+                    if let Some(uv) = self.cursor_to_canvas_uv(position) {
+                        let uvw = self.screen_uv_to_volume_uvw(uv);
+                        let sim_uv = Vec2::new(uvw.x, uvw.y);
+                        self.solver.params.splat_pos_z = uvw.z;
+                        let prev = self.last_mouse_uv.unwrap_or(sim_uv);
+                        let is_obstacle_mode = (!self.is_3d_mode && self.right_mouse_down)
+                            || self.brush_tool != BrushTool::FluidAndDye;
 
                         if is_obstacle_mode {
-                            // Low-pass filter the cursor trajectory so hand jitter turns into a
-                            // smooth, straight-ish stone ridge, and pass the line segment `[prev, smoothed]`
-                            // in `(splat_vel, splat_pos)` for capsule SDF evaluation in `paint_obstacles`.
-                            let smoothed = prev.lerp(uv, 0.38);
+                            let smoothed = prev.lerp(sim_uv, 0.38);
                             self.last_mouse_uv = Some(smoothed);
                             self.solver.params.splat_vel = [prev.x, prev.y];
                             self.solver.params.splat_pos = [smoothed.x, smoothed.y];
                         } else {
-                            // Compute cursor movement delta since the last mouse event and scale by
-                            // `SIM_RES` so velocity is expressed in simulation grid texels per second.
-                            let delta = (uv - prev) * (SIM_RES as f32) * self.splat_force;
-                            self.last_mouse_uv = Some(uv);
-                            self.solver.params.splat_pos = [uv.x, uv.y];
+                            let sim_scale = self.solver.params.sim_size[0];
+                            let delta = (sim_uv - prev) * sim_scale * self.splat_force;
+                            self.last_mouse_uv = Some(sim_uv);
+                            self.solver.params.splat_pos = [sim_uv.x, sim_uv.y];
                             self.solver.params.splat_vel = [delta.x, delta.y];
                         }
                         self.solver.params.splat_active = 1;
@@ -235,8 +328,9 @@ impl AppState {
                         self.solver.params.splat_active = 0;
                     }
                 } else if let Some(uv) = self.cursor_to_canvas_uv(position) {
-                    // Track hover position so the on-canvas brush reticle follows the cursor!
-                    self.solver.params.splat_pos = [uv.x, uv.y];
+                    let uvw = self.screen_uv_to_volume_uvw(uv);
+                    self.solver.params.splat_pos = [uvw.x, uvw.y];
+                    self.solver.params.splat_pos_z = uvw.z;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -275,9 +369,9 @@ impl AppState {
         let mut step_once_requested = false;
         let mut requested_dye_res: Option<u32> = None;
         let mut requested_scenario: Option<ScenarioMode> = None;
+        let mut requested_dimension_toggle: Option<bool> = None;
         let raw_input = self.egui_state.take_egui_input(&self.gpu.window);
 
-        // Run the immediate-mode UI pass to collect widget state changes and tessellated UI geometry.
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             egui::SidePanel::left("controls_panel")
                 .default_width(SIDE_PANEL_WIDTH)
@@ -285,7 +379,33 @@ impl AppState {
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.heading("fluid-rs");
-                        ui.small("Interactive 2D Eulerian Fluid Simulator");
+                        ui.small("Interactive 3D & 2D Eulerian Fluid Simulator");
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(self.is_3d_mode, "🧊 3D Volumetric")
+                                .on_hover_text(
+                                    "Full 3D Navier-Stokes & Drift-Flux solver (64³ physics / 128³ dye) with 3D volumetric raymarching, webgpu-water free-surface waves & caustics, and Right-Click camera orbit.",
+                                )
+                                .clicked()
+                                && !self.is_3d_mode
+                            {
+                                requested_dimension_toggle = Some(true);
+                            }
+                            if ui
+                                .selectable_label(!self.is_3d_mode, "🖼️ 2D Classic")
+                                .on_hover_text(
+                                    "High-resolution 2D Eulerian solver (512² physics / 1024²–2048² dye) for ultra-crisp 2D cross-section experiments.",
+                                )
+                                .clicked()
+                                && self.is_3d_mode
+                            {
+                                requested_dimension_toggle = Some(false);
+                            }
+                        });
+                        if self.is_3d_mode {
+                            ui.small("🖱️ Left-Drag: Pour/Draw | Right-Drag: Orbit 3D | Scroll: Zoom");
+                        }
                         ui.separator();
 
                         // ====================================================
@@ -850,32 +970,36 @@ impl AppState {
                             )
                             .on_hover_text("Simulation timestep Δt in seconds per frame.");
 
-                            ui.horizontal(|ui| {
-                                ui.label("Dye Grid:")
-                                    .on_hover_text("Decoupled resolution of the visual dye texture (physics runs at 512×512).");
-                                let current_dye = self.solver.dye.width;
-                                for res in [512u32, 1024, 2048] {
-                                    if ui
-                                        .selectable_label(current_dye == res, format!("{res}²"))
-                                        .on_hover_text(format!(
-                                            "Switch dye texture resolution to {res}×{res}."
-                                        ))
-                                        .clicked()
-                                        && current_dye != res
-                                    {
-                                        requested_dye_res = Some(res);
+                            if !self.is_3d_mode {
+                                ui.horizontal(|ui| {
+                                    ui.label("Dye Grid:")
+                                        .on_hover_text("Decoupled resolution of the 2D visual dye texture (physics runs at 512×512).");
+                                    let current_dye = self.solver.dye.width;
+                                    for res in [512u32, 1024, 2048] {
+                                        if ui
+                                            .selectable_label(current_dye == res, format!("{res}²"))
+                                            .on_hover_text(format!(
+                                                "Switch 2D dye texture resolution to {res}×{res}."
+                                            ))
+                                            .clicked()
+                                            && current_dye != res
+                                        {
+                                            requested_dye_res = Some(res);
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                         });
 
                         ui.separator();
                         ui.small(format!(
-                            "Physics Grid: {}×{} | Dye Grid: {}×{}",
+                            "Physics: {}×{}×{} | Dye: {}×{}×{}",
                             self.solver.velocity.width,
                             self.solver.velocity.height,
+                            self.solver.velocity.depth,
                             self.solver.dye.width,
                             self.solver.dye.height,
+                            self.solver.dye.depth,
                         ));
                     });
                 });
@@ -893,9 +1017,40 @@ impl AppState {
         self.egui_state
             .handle_platform_output(&self.gpu.window, full_output.platform_output);
 
+        if let Some(enable_3d) = requested_dimension_toggle {
+            self.is_3d_mode = enable_3d;
+            if enable_3d {
+                self.splat_radius = 0.045;
+                self.solver.resize_all_grids(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    SIM_RES_3D,
+                    SIM_RES_3D,
+                    SIM_RES_3D,
+                    DYE_RES_3D,
+                    DYE_RES_3D,
+                    DYE_RES_3D,
+                );
+            } else {
+                self.splat_radius = 0.025;
+                self.solver.resize_all_grids(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    SIM_RES_2D,
+                    SIM_RES_2D,
+                    1,
+                    DYE_RES_2D,
+                    DYE_RES_2D,
+                    1,
+                );
+            }
+            requested_scenario = Some(self.scenario_mode);
+        }
+
         if let Some(new_res) = requested_dye_res {
+            let depth = if self.is_3d_mode { new_res } else { 1 };
             self.solver
-                .resize_dye_grid(&self.gpu.device, &self.gpu.queue, new_res, new_res);
+                .resize_dye_grid(&self.gpu.device, &self.gpu.queue, new_res, new_res, depth);
             if self.scenario_mode == ScenarioMode::Guinness {
                 apply_scenario(
                     self.scenario_mode,
@@ -934,7 +1089,7 @@ impl AppState {
         self.solver.params.display_mode = self.display_mode as u32;
         self.solver.params.use_f32_bilerp =
             u32::from(self.use_f32_bilerp) | (u32::from(self.show_boundary_markers) << 1);
-        self.solver.params.obstacle_brush_mode = if self.right_mouse_down {
+        self.solver.params.obstacle_brush_mode = if !self.is_3d_mode && self.right_mouse_down {
             BrushTool::PaintObstacle as u32
         } else {
             self.brush_tool as u32

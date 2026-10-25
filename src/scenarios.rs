@@ -110,13 +110,14 @@ pub fn apply_scenario(
             params.foam_yield_viscosity = 0.0;
             params.bubble_slip_velocity = 0.0;
             params.hindered_settling_exp = 2.0;
-            // Clear all obstacles for the open coffee cup.
-            obstacles.clear(queue, 16);
+            if obstacles.depth > 1 {
+                upload_3d_coffee_mug(obstacles, queue);
+            } else {
+                obstacles.clear(queue, 16);
+            }
             DisplayMode::Dye
         }
         ScenarioMode::RiverRocks => {
-            // Moderate vorticity and low velocity damping sustain a long, rhythmic
-            // von Kármán vortex street downstream of each boulder.
             params.vorticity_strength = 18.0;
             params.velocity_dissipation = 0.995;
             params.dye_dissipation = 0.9995;
@@ -130,8 +131,6 @@ pub fn apply_scenario(
             params.bubble_slip_velocity = 0.0;
             params.hindered_settling_exp = 2.0;
 
-            // Place a primary bluff cylinder upstream to trigger classic vortex shedding,
-            // flanked by two downstream boulders that split the wake.
             let rocks = [
                 CircularRock {
                     center: [0.24, 0.50],
@@ -157,7 +156,11 @@ pub fn apply_scenario(
                 params.inflow_velocity,
                 p_head,
             );
-            DisplayMode::RawDye
+            if obstacles.depth > 1 {
+                DisplayMode::Dye
+            } else {
+                DisplayMode::RawDye
+            }
         }
         ScenarioMode::Guinness => {
             params.vorticity_strength = 14.0;
@@ -196,6 +199,58 @@ pub fn apply_scenario(
     }
 }
 
+/// Generates a 3D cylindrical coffee mug (`r <= 0.42`, `v in [0.08, 0.92]`) when `MilkCoffee` runs in 3D mode.
+fn upload_3d_coffee_mug(obstacles: &PingPongTexture, queue: &wgpu::Queue) {
+    let w = obstacles.width;
+    let h = obstacles.height;
+    let d = obstacles.depth;
+    let aa = 1.8 / h.max(1) as f32;
+    let mut obs_pixels = vec![[0.0f32; 4]; (w * h * d) as usize];
+
+    for z in 0..d {
+        let wz = (z as f32 + 0.5) / d as f32 - 0.5;
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let ux = (x as f32 + 0.5) / w as f32 - 0.5;
+                let radial_r = (ux * ux + wz * wz).sqrt();
+                let dist_side = radial_r - 0.41;
+                let dist_top = 0.06 - v;
+                let dist_bot = v - 0.93;
+                let signed_outside = dist_side.max(dist_top).max(dist_bot);
+                if signed_outside > -aa {
+                    let coverage = smoothstep(-aa, aa, signed_outside);
+                    let dome = (1.0 - (signed_outside / 0.04).clamp(0.0, 1.0)).max(0.2);
+                    obs_pixels[((z * h + y) * w + x) as usize] = [coverage, 0.0, 0.0, dome];
+                }
+            }
+        }
+    }
+
+    let data: &[u8] = bytemuck::cast_slice(&obs_pixels);
+    for tex in [&obstacles.read.texture, &obstacles.write.texture] {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 16),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: d,
+            },
+        );
+    }
+}
+
 /// Rasterizes circular boulders into `obstacles` and initializes `velocity` and `pressure`
 /// to the steady-state pressure-driven channel flow ($p(x) = P_{\text{head}}(1 - x/W)$).
 fn upload_rocks_and_initial_river_state(
@@ -209,49 +264,53 @@ fn upload_rocks_and_initial_river_state(
 ) {
     let w = obstacles.width;
     let h = obstacles.height;
+    let d = obstacles.depth;
     let aspect = w as f32 / h.max(1) as f32;
-    let mut obs_pixels = vec![[0.0f32; 4]; (w * h) as usize];
-    let mut vel_pixels = vec![[0.0f32; 4]; (w * h) as usize];
-    let mut p_pixels = vec![[0.0f32; 4]; (w * h) as usize];
+    let total = (w * h * d) as usize;
+    let mut obs_pixels = vec![[0.0f32; 4]; total];
+    let mut vel_pixels = vec![[0.0f32; 4]; total];
+    let mut p_pixels = vec![[0.0f32; 4]; total];
 
-    for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
-        let wall_taper = smoothstep(0.02, 0.10, v) * (1.0 - smoothstep(0.90, 0.98, v));
-        for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let idx = (y * w + x) as usize;
+    let inlet_cols = (w / 32).max(2);
+    let drain_cols = (w / 40).max(2);
 
-            let mut inside_rock = false;
-            let aa_width = 1.5 / h.max(1) as f32;
-            for rock in rocks {
-                let dx = (u - rock.center[0]) * aspect;
-                let dy = v - rock.center[1];
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist <= rock.radius + aa_width {
-                    let coverage = smoothstep(rock.radius + aa_width, rock.radius - aa_width, dist);
-                    let norm_r = (dist / rock.radius.max(1e-5)).clamp(0.0, 1.0);
-                    let dome_height = (1.0 - norm_r * norm_r).max(0.0).sqrt();
-                    // `obs.y = 0.0` for solid rocks (`obs.y > 0` is reserved for Sources, `< 0` for Drains).
-                    obs_pixels[idx] = [coverage, 0.0, 0.0, dome_height];
-                    inside_rock = coverage > 0.5;
-                    break;
-                }
-            }
+    for z in 0..d {
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            let wall_taper = smoothstep(0.02, 0.10, v) * (1.0 - smoothstep(0.90, 0.98, v));
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let idx = ((z * h + y) * w + x) as usize;
 
-            if !inside_rock {
-                // Encode the river's Left Inlet Source (`x < 10`: `obs.y = 1.0`, direction `(1, 0)`)
-                // and Right Outlet Drain (`x >= w - 8`: `obs.y = -1.0`) directly into `obstacles`!
-                // This makes the river's inlet and outlet visible on-screen AND editable with the
-                // Source, Drain, and Eraser mouse tools!
-                if x < 10 && v > 0.06 && v < 0.94 {
-                    obs_pixels[idx] = [0.0, 1.0, 1.0, 0.0];
-                } else if x >= w.saturating_sub(8) && v > 0.06 && v < 0.94 {
-                    obs_pixels[idx] = [0.0, -1.0, 0.0, 0.0];
+                let mut inside_rock = false;
+                let aa_width = 1.5 / h.max(1) as f32;
+                for rock in rocks {
+                    let dx = (u - rock.center[0]) * aspect;
+                    let dy = v - rock.center[1];
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= rock.radius + aa_width {
+                        let coverage =
+                            smoothstep(rock.radius + aa_width, rock.radius - aa_width, dist);
+                        let norm_r = (dist / rock.radius.max(1e-5)).clamp(0.0, 1.0);
+                        let dome_height = (1.0 - norm_r * norm_r).max(0.0).sqrt();
+                        obs_pixels[idx] = [coverage, 0.0, 0.0, dome_height];
+                        inside_rock = coverage > 0.5;
+                        break;
+                    }
                 }
 
-                vel_pixels[idx] = [inflow_velocity * wall_taper, 0.0, 0.0, 1.0];
-                let p_linear = p_head * (1.0 - (x as f32 / (w.saturating_sub(1).max(1) as f32)));
-                p_pixels[idx] = [p_linear, 0.0, 0.0, 1.0];
+                if !inside_rock {
+                    if x < inlet_cols && v > 0.06 && v < 0.94 {
+                        obs_pixels[idx] = [0.0, 1.0, 1.0, 0.0];
+                    } else if x >= w.saturating_sub(drain_cols) && v > 0.06 && v < 0.94 {
+                        obs_pixels[idx] = [0.0, -1.0, 0.0, 0.0];
+                    }
+
+                    vel_pixels[idx] = [inflow_velocity * wall_taper, 0.0, 0.0, 1.0];
+                    let p_linear =
+                        p_head * (1.0 - (x as f32 / (w.saturating_sub(1).max(1) as f32)));
+                    p_pixels[idx] = [p_linear, 0.0, 0.0, 1.0];
+                }
             }
         }
     }
@@ -278,7 +337,7 @@ fn upload_rocks_and_initial_river_state(
                 wgpu::Extent3d {
                     width: w,
                     height: h,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: d,
                 },
             );
         }
@@ -290,8 +349,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Returns the horizontal inner half-width of the procedural Guinness pint glass at vertical coordinate `v` in `[0, 1]`.
-/// Matches `pint_glass_half_width(v)` in `src/shaders/buoyancy.wgsl`.
 fn pint_glass_half_width(v: f32) -> f32 {
     let t = ((0.92 - v) / 0.84).clamp(0.0, 1.0);
     let taper = 0.185 + (0.305 - 0.185) * smoothstep(0.0, 0.82, t);
@@ -299,8 +356,8 @@ fn pint_glass_half_width(v: f32) -> f32 {
     taper + tulip_lip
 }
 
-/// Generates the curved tulip pint glass obstacle mask and seeds the initial nitrogen bubble cloud
-/// and Boycott circulation for `ScenarioMode::Guinness`.
+/// Generates the curved tulip pint glass obstacle mask (2D slice or 3D volume of revolution)
+/// and seeds the initial nitrogen bubble cloud for `ScenarioMode::Guinness`.
 fn upload_guinness_pint_glass_and_initial_state(
     velocity: &PingPongTexture,
     dye: &PingPongTexture,
@@ -309,35 +366,40 @@ fn upload_guinness_pint_glass_and_initial_state(
 ) {
     let sim_w = obstacles.width;
     let sim_h = obstacles.height;
+    let sim_d = obstacles.depth;
     let aa = 1.8 / sim_h.max(1) as f32;
 
-    let mut obs_pixels = vec![[0.0f32; 4]; (sim_w * sim_h) as usize];
-    let mut vel_pixels = vec![[0.0f32; 4]; (sim_w * sim_h) as usize];
+    let sim_total = (sim_w * sim_h * sim_d) as usize;
+    let mut obs_pixels = vec![[0.0f32; 4]; sim_total];
+    let mut vel_pixels = vec![[0.0f32; 4]; sim_total];
 
-    for y in 0..sim_h {
-        let v = (y as f32 + 0.5) / sim_h as f32;
-        let half_w = pint_glass_half_width(v);
-        for x in 0..sim_w {
-            let u = (x as f32 + 0.5) / sim_w as f32;
-            let idx = (y * sim_w + x) as usize;
-            let dx = u - 0.5;
-            let abs_dx = dx.abs();
+    for z in 0..sim_d {
+        let w_coord = if sim_d > 1 {
+            (z as f32 + 0.5) / sim_d as f32 - 0.5
+        } else {
+            0.0
+        };
+        for y in 0..sim_h {
+            let v = (y as f32 + 0.5) / sim_h as f32;
+            let half_w = pint_glass_half_width(v);
+            for x in 0..sim_w {
+                let u = (x as f32 + 0.5) / sim_w as f32;
+                let idx = ((z * sim_h + y) * sim_w + x) as usize;
+                let dx = u - 0.5;
+                let radial_r = (dx * dx + w_coord * w_coord).sqrt();
 
-            // Signed distance into the solid exterior of the pint glass (`> 0` outside the glass).
-            let dist_side = abs_dx - half_w;
-            let dist_top = 0.065 - v;
-            let dist_bot = v - 0.92;
-            let signed_outside = dist_side.max(dist_top).max(dist_bot);
+                let dist_side = radial_r - half_w;
+                let dist_top = 0.065 - v;
+                let dist_bot = v - 0.92;
+                let signed_outside = dist_side.max(dist_top).max(dist_bot);
 
-            if signed_outside > -aa {
-                let coverage = smoothstep(-aa, aa, signed_outside);
-                let dome = (1.0 - (signed_outside / 0.04).clamp(0.0, 1.0)).max(0.2);
-                obs_pixels[idx] = [coverage, 0.0, 0.0, dome];
-            } else {
-                // Start from rest (`vel = 0`): the Boycott circulation and downward wall cascade
-                // emerge 100% naturally from upward bubble slip away from the outward-sloping
-                // pint glass walls (`boycott_zero_influx_mask`) and Boussinesq buoyancy!
-                vel_pixels[idx] = [0.0, 0.0, 0.0, 1.0];
+                if signed_outside > -aa {
+                    let coverage = smoothstep(-aa, aa, signed_outside);
+                    let dome = (1.0 - (signed_outside / 0.04).clamp(0.0, 1.0)).max(0.2);
+                    obs_pixels[idx] = [coverage, 0.0, 0.0, dome];
+                } else {
+                    vel_pixels[idx] = [0.0, 0.0, 0.0, 1.0];
+                }
             }
         }
     }
@@ -363,46 +425,40 @@ fn upload_guinness_pint_glass_and_initial_state(
                 wgpu::Extent3d {
                     width: sim_w,
                     height: sim_h,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: sim_d,
                 },
             );
         }
     }
 
-    // Seed the high-resolution `dye` texture for `ScenarioMode::Guinness`:
-    // Channel layout in Guinness mode:
-    // - `dye.r`: Packed creamy foam head density ($f \in [0, 1]$). Starts as a thin 2mm collar
-    //            right at the top meniscus (`v in [0.065, 0.078]`) and grows downward over time!
-    // - `dye.g`: Dissolved nitrogen gas reservoir ($g \in [0, 1]$) that nucleates micro-bubbles
-    //            during the first ~15 seconds of the pour.
-    // - `dye.b`: Subtle wave texture variation.
-    // - `dye.a`: Suspended nitrogen micro-bubble density ($b \in [0, 1]$) that drives the Boycott
-    //            cascade and rises from the bottom up to feed the growing foam head!
     let dye_w = dye.width;
     let dye_h = dye.height;
-    let mut dye_pixels = vec![[0.0f32; 4]; (dye_w * dye_h) as usize];
+    let dye_d = dye.depth;
+    let mut dye_pixels = vec![[0.0f32; 4]; (dye_w * dye_h * dye_d) as usize];
 
-    for y in 0..dye_h {
-        let v = (y as f32 + 0.5) / dye_h as f32;
-        let half_w = pint_glass_half_width(v);
-        for x in 0..dye_w {
-            let u = (x as f32 + 0.5) / dye_w as f32;
-            let dx = u - 0.5;
-            let abs_dx = dx.abs();
-            if (0.065..=0.92).contains(&v) && abs_dx <= half_w {
-                let r_norm = abs_dx / half_w.max(1e-4);
-                // Seed the freshly poured pint with a realistic initial dispersed gas volume
-                // fraction ($\phi_0 \approx 0.21$, with slight pour turbulence) and **zero**
-                // pre-baked foam head! Because the Finite-Volume Richardson-Zaki drift-flux pass
-                // (`drift_flux_dye`) strictly conserves $\sum \phi$, as this 21% gas volume rises
-                // and jams against the top ceiling at $\phi_{\text{foam}} \approx 0.90$, the foam
-                // head grows downward from 0 thickness to ~20% of the glass height while the
-                // lower 80% of the glass clears to $\phi = 0$ and comes to complete rest!
-                let pour_turbulence =
-                    0.42 + 0.08 * (u * 37.0 + v * 29.0).sin() * (v * 53.0 - r_norm * 19.0).cos();
-                let initial_phi = pour_turbulence * smoothstep(0.92, 0.88, v);
-
-                dye_pixels[(y * dye_w + x) as usize] = [0.0, 0.0, 0.0, initial_phi];
+    for z in 0..dye_d {
+        let w_coord = if dye_d > 1 {
+            (z as f32 + 0.5) / dye_d as f32 - 0.5
+        } else {
+            0.0
+        };
+        for y in 0..dye_h {
+            let v = (y as f32 + 0.5) / dye_h as f32;
+            let half_w = pint_glass_half_width(v);
+            for x in 0..dye_w {
+                let u = (x as f32 + 0.5) / dye_w as f32;
+                let dx = u - 0.5;
+                let radial_r = (dx * dx + w_coord * w_coord).sqrt();
+                if (0.065..=0.92).contains(&v) && radial_r <= half_w {
+                    let r_norm = radial_r / half_w.max(1e-4);
+                    let pour_turbulence = 0.42
+                        + 0.08
+                            * (u * 37.0 + v * 29.0 + w_coord * 23.0).sin()
+                            * (v * 53.0 - r_norm * 19.0).cos();
+                    let initial_phi = pour_turbulence * smoothstep(0.92, 0.88, v);
+                    dye_pixels[((z * dye_h + y) * dye_w + x) as usize] =
+                        [0.0, 0.0, 0.0, initial_phi];
+                }
             }
         }
     }
@@ -425,7 +481,7 @@ fn upload_guinness_pint_glass_and_initial_state(
             wgpu::Extent3d {
                 width: dye_w,
                 height: dye_h,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: dye_d,
             },
         );
     }

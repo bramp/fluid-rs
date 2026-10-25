@@ -12,62 +12,65 @@
 //! [`PingPongTexture::swap`] on the CPU (an $O(1)$ pointer swap) so `write` becomes `read`
 //! for the next pass.
 
-/// A single 2D GPU texture paired with its default [`wgpu::TextureView`] and dimensions.
+/// A single 3D (or 2D when `depth == 1`) GPU texture paired with its [`wgpu::TextureView`] and dimensions.
 pub struct GpuTexture {
-    /// Underlying GPU texture allocation.
+    /// Underlying GPU texture allocation (`TextureDimension::D3`).
     pub texture: wgpu::Texture,
-    /// View handle used when binding this texture to a [`wgpu::BindGroup`].
+    /// View handle (`TextureViewDimension::D3`) used when binding this texture to a [`wgpu::BindGroup`].
     pub view: wgpu::TextureView,
-    /// Grid width in texels.
+    /// Grid width in texels (X axis).
     pub width: u32,
-    /// Grid height in texels.
+    /// Grid height in texels (Y axis).
     pub height: u32,
+    /// Grid depth in texels (Z axis; `1` in 2D Classic mode, `> 1` in 3D Volumetric mode).
+    pub depth: u32,
 }
 
 impl GpuTexture {
-    /// Allocates a 2D GPU texture configured for both compute storage writes and shader sampling.
+    /// Allocates a 3D GPU texture (`depth >= 1`) configured for both compute storage writes and shader sampling.
     pub fn new(
         device: &wgpu::Device,
         width: u32,
         height: u32,
+        depth: u32,
         format: wgpu::TextureFormat,
         label: &str,
     ) -> Self {
+        let depth = depth.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width,
                 height,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: depth,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: wgpu::TextureDimension::D3,
             format,
-            // TEXTURE_BINDING: allows reading via `textureLoad` or bilinear `textureSampleLevel`.
-            // STORAGE_BINDING: allows writing via `textureStore` in compute shaders.
-            // COPY_DST / COPY_SRC: allows clearing or uploading initial scenario data from the CPU.
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
         Self {
             texture,
             view,
             width,
             height,
+            depth,
         }
     }
 
     /// Zeroes out this texture on the GPU using `queue.write_texture`.
-    ///
-    /// Uses `write_texture` rather than `CommandEncoder::clear_texture` because `clear_texture`
-    /// requires an optional native-only `CLEAR_TEXTURE` wgpu feature that is not supported on WebGPU.
     pub fn clear(&self, queue: &wgpu::Queue, bytes_per_pixel: u32) {
-        let zero_data = vec![0u8; (self.width * self.height * bytes_per_pixel) as usize];
+        let zero_data =
+            vec![0u8; (self.width * self.height * self.depth * bytes_per_pixel) as usize];
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -84,7 +87,7 @@ impl GpuTexture {
             wgpu::Extent3d {
                 width: self.width,
                 height: self.height,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: self.depth,
             },
         );
     }
@@ -92,32 +95,37 @@ impl GpuTexture {
 
 /// A pair of identical [`GpuTexture`]s (`read` and `write`) for hazard-free iterative compute passes.
 pub struct PingPongTexture {
-    /// Source texture bound as read-only (`texture_2d<f32>`) in the current compute pass.
+    /// Source texture bound as read-only (`texture_3d<f32>`) in the current compute pass.
     pub read: GpuTexture,
-    /// Destination texture bound as write-only (`texture_storage_2d<..., write>`) in the current compute pass.
+    /// Destination texture bound as write-only (`texture_storage_3d<..., write>`) in the current compute pass.
     pub write: GpuTexture,
-    /// Grid width in texels.
+    /// Grid width in texels (X axis).
     pub width: u32,
-    /// Grid height in texels.
+    /// Grid height in texels (Y axis).
     pub height: u32,
+    /// Grid depth in texels (Z axis; `1` in 2D mode, `> 1` in 3D mode).
+    pub depth: u32,
 }
 
 impl PingPongTexture {
-    /// Allocates two GPU textures (`{label}_a` and `{label}_b`) with identical dimensions and `format`.
+    /// Allocates two GPU textures (`{label}_a` and `{label}_b`) with identical 3D dimensions and `format`.
     pub fn new(
         device: &wgpu::Device,
         width: u32,
         height: u32,
+        depth: u32,
         format: wgpu::TextureFormat,
         label: &str,
     ) -> Self {
-        let read = GpuTexture::new(device, width, height, format, &format!("{label}_a"));
-        let write = GpuTexture::new(device, width, height, format, &format!("{label}_b"));
+        let depth = depth.max(1);
+        let read = GpuTexture::new(device, width, height, depth, format, &format!("{label}_a"));
+        let write = GpuTexture::new(device, width, height, depth, format, &format!("{label}_b"));
         Self {
             read,
             write,
             width,
             height,
+            depth,
         }
     }
 

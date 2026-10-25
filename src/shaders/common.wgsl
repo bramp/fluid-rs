@@ -40,7 +40,37 @@ struct SimParams {
     enable_rk2: u32,
     particle_count: u32,
     frame_counter: u32,
+
+    sim_depth: f32,
+    inv_sim_depth: f32,
+    dye_depth: f32,
+    inv_dye_depth: f32,
+
+    camera_yaw: f32,
+    camera_pitch: f32,
+    camera_distance: f32,
+    splat_pos_z: f32,
 };
+
+fn is_3d_mode() -> bool {
+    return params.sim_depth > 1.5;
+}
+
+fn sim_dims() -> vec3<f32> {
+    return vec3<f32>(params.sim_size.x, params.sim_size.y, params.sim_depth);
+}
+
+fn inv_sim_dims() -> vec3<f32> {
+    return vec3<f32>(params.inv_sim_size.x, params.inv_sim_size.y, params.inv_sim_depth);
+}
+
+fn dye_dims() -> vec3<f32> {
+    return vec3<f32>(params.dye_size.x, params.dye_size.y, params.dye_depth);
+}
+
+fn inv_dye_dims() -> vec3<f32> {
+    return vec3<f32>(params.inv_dye_size.x, params.inv_dye_size.y, params.inv_dye_depth);
+}
 
 // Returns `true` if `obs` texel represents a solid obstacle and obstacle boundaries are enabled.
 fn is_obstacle_solid(obs: vec4<f32>) -> bool {
@@ -58,35 +88,60 @@ fn is_drain_cell(obs: vec4<f32>) -> bool {
 }
 
 // Converts integer texel coordinates `(i, j)` to normalized cell-center UV coordinates in `[0.0, 1.0]`.
-// Adding `0.5` samples the exact geometric center of the grid cell rather than its top-left corner.
 fn texel_to_uv(coords: vec2<i32>, inv_size: vec2<f32>) -> vec2<f32> {
     return (vec2<f32>(coords) + 0.5) * inv_size;
 }
 
-// Clamps integer texel coordinates to valid grid bounds `[0, size - 1]` for safe `textureLoad` neighbor reads.
+// Converts 3D integer voxel coordinates `(i, j, k)` to normalized voxel-center UVW in `[0.0, 1.0]^3`.
+fn texel_to_uvw(coords: vec3<i32>, inv_size: vec3<f32>) -> vec3<f32> {
+    return (vec3<f32>(coords) + 0.5) * inv_size;
+}
+
+// Clamps 2D integer texel coordinates to valid grid bounds `[0, size - 1]`.
 fn clamp_coords(coords: vec2<i32>, size: vec2<f32>) -> vec2<i32> {
     return clamp(coords, vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
 }
 
-// Performs bilinear interpolation of `tex` at normalized `uv` in `[0.0, 1.0]` using `textureLoad`.
-//
-// Bit 0 of `params.use_f32_bilerp` (`& 1u`) toggles full 32-bit float (`f32`) interpolation vs.
-// 8-bit fixed-point (`1/256` steps) sub-texel quantization.
-fn bilerp(tex: texture_2d<f32>, uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-    // Map normalized UV [0, 1] to continuous texel-center coordinates where texel (i, j) is at (i, j).
-    let pos = clamp(uv * size - 0.5, vec2<f32>(0.0), size - 1.0001);
-    let base = vec2<i32>(floor(pos));
-    var frac = pos - vec2<f32>(base);
+// Clamps 3D integer voxel coordinates to valid grid bounds `[0, size - 1]`.
+fn clamp_coords_3d(coords: vec3<i32>, size: vec3<f32>) -> vec3<i32> {
+    return clamp(coords, vec3<i32>(0), max(vec3<i32>(size) - vec3<i32>(1), vec3<i32>(0)));
+}
+
+// Performs trilinear (or 2D bilinear when `size.z <= 1.5`) interpolation of `tex` at normalized
+// `uvw` in `[0.0, 1.0]^3` using `textureLoad`.
+fn trilerp(tex: texture_3d<f32>, uvw: vec3<f32>, size: vec3<f32>) -> vec4<f32> {
+    let pos = clamp(uvw * size - 0.5, vec3<f32>(0.0), max(size - 1.0001, vec3<f32>(0.0)));
+    let base = vec3<i32>(floor(pos));
+    var frac = pos - vec3<f32>(base);
     if (params.use_f32_bilerp & 1u) == 0u {
         frac = floor(frac * 256.0) / 256.0;
     }
 
-    let c00 = textureLoad(tex, clamp_coords(base + vec2<i32>(0, 0), size), 0);
-    let c10 = textureLoad(tex, clamp_coords(base + vec2<i32>(1, 0), size), 0);
-    let c01 = textureLoad(tex, clamp_coords(base + vec2<i32>(0, 1), size), 0);
-    let c11 = textureLoad(tex, clamp_coords(base + vec2<i32>(1, 1), size), 0);
+    if size.z <= 1.5 {
+        let c00 = textureLoad(tex, clamp_coords_3d(vec3<i32>(base.x + 0, base.y + 0, 0), size), 0);
+        let c10 = textureLoad(tex, clamp_coords_3d(vec3<i32>(base.x + 1, base.y + 0, 0), size), 0);
+        let c01 = textureLoad(tex, clamp_coords_3d(vec3<i32>(base.x + 0, base.y + 1, 0), size), 0);
+        let c11 = textureLoad(tex, clamp_coords_3d(vec3<i32>(base.x + 1, base.y + 1, 0), size), 0);
+        return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+    }
 
-    let top = mix(c00, c10, frac.x);
-    let bottom = mix(c01, c11, frac.x);
-    return mix(top, bottom, frac.y);
+    let c000 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(0, 0, 0), size), 0);
+    let c100 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(1, 0, 0), size), 0);
+    let c010 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(0, 1, 0), size), 0);
+    let c110 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(1, 1, 0), size), 0);
+
+    let c001 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(0, 0, 1), size), 0);
+    let c101 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(1, 0, 1), size), 0);
+    let c011 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(0, 1, 1), size), 0);
+    let c111 = textureLoad(tex, clamp_coords_3d(base + vec3<i32>(1, 1, 1), size), 0);
+
+    let slice0 = mix(mix(c000, c100, frac.x), mix(c010, c110, frac.x), frac.y);
+    let slice1 = mix(mix(c001, c101, frac.x), mix(c011, c111, frac.x), frac.y);
+    return mix(slice0, slice1, frac.z);
+}
+
+// 2D convenience wrapper that samples slice `z = 0.5` of a `texture_3d<f32>`.
+fn bilerp(tex: texture_3d<f32>, uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let z_dim = select(params.sim_depth, params.dye_depth, abs(size.x - params.dye_size.x) < 0.5);
+    return trilerp(tex, vec3<f32>(uv, 0.5), vec3<f32>(size, z_dim));
 }

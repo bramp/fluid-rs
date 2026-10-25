@@ -108,6 +108,7 @@ pub struct FluidSolver {
     particle_buffer: wgpu::Buffer,
     particles_compute_bgl: wgpu::BindGroupLayout,
     particles_compute_pipeline: wgpu::ComputePipeline,
+    particles_render_bgl: wgpu::BindGroupLayout,
     particles_render_pipeline: wgpu::RenderPipeline,
 
     render_bind_group_layout: wgpu::BindGroupLayout,
@@ -115,48 +116,62 @@ pub struct FluidSolver {
 }
 
 impl FluidSolver {
-    /// Allocates simulation textures and compiles all compute and render pipelines.
-    ///
-    /// # Arguments
-    ///
-    /// * `device` - Logical GPU device used to allocate resources.
-    /// * `surface_format` - Swapchain pixel format targeted by the fullscreen render pipeline.
-    /// * `sim_width` / `sim_height` - Resolution of the physics grid (`velocity`, `pressure`, etc.).
-    /// * `dye_width` / `dye_height` - Resolution of the visual pigment grid (`dye`).
+    /// Allocates simulation textures (`TextureDimension::D3`, with `sim_depth = 1` for 2D Classic
+    /// or `sim_depth > 1` for 3D Volumetric) and compiles all compute and render pipelines.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
         sim_width: u32,
         sim_height: u32,
+        sim_depth: u32,
         dye_width: u32,
         dye_height: u32,
+        dye_depth: u32,
     ) -> Self {
-        let params = SimParams::new(sim_width, sim_height, dye_width, dye_height);
+        let params = SimParams::new(
+            sim_width, sim_height, sim_depth, dye_width, dye_height, dye_depth,
+        );
 
-        // Allocate the GPU uniform buffer and initialize it with our default SimParams bytes.
-        // COPY_DST allows `queue.write_buffer` to update it every frame without reallocating.
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim_params_buffer"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        // Why Rgba32Float with software `bilerp`?
-        // Using full 32-bit IEEE 754 floats (`Rgba32Float`) eliminates 16-bit half-float (`f16`)
-        // mantissa quantization so mass-conserving Laplacian diffusion ($\kappa \nabla^2 \phi$)
-        // and MacCormack error correction operate with 7-digit precision. Because our shaders
-        // perform bilinear interpolation via `textureLoad` (`bilerp` in `common.wgsl`) rather than
-        // hardware `textureSampleLevel`, `Rgba32Float` (`filterable: false`) works on 100% of
-        // core WebGPU and native devices with `wgpu::Features::empty()`!
         let tex_format = wgpu::TextureFormat::Rgba32Float;
-        let velocity = PingPongTexture::new(device, sim_width, sim_height, tex_format, "velocity");
-        let dye = PingPongTexture::new(device, dye_width, dye_height, tex_format, "dye");
-        let pressure = PingPongTexture::new(device, sim_width, sim_height, tex_format, "pressure");
-        let divergence = GpuTexture::new(device, sim_width, sim_height, tex_format, "divergence");
-        let curl = GpuTexture::new(device, sim_width, sim_height, tex_format, "curl");
-        let scratch_dye = GpuTexture::new(device, dye_width, dye_height, tex_format, "scratch_dye");
-        let obstacles =
-            PingPongTexture::new(device, sim_width, sim_height, tex_format, "obstacles");
+        let velocity = PingPongTexture::new(
+            device, sim_width, sim_height, sim_depth, tex_format, "velocity",
+        );
+        let dye = PingPongTexture::new(device, dye_width, dye_height, dye_depth, tex_format, "dye");
+        let pressure = PingPongTexture::new(
+            device, sim_width, sim_height, sim_depth, tex_format, "pressure",
+        );
+        let divergence = GpuTexture::new(
+            device,
+            sim_width,
+            sim_height,
+            sim_depth,
+            tex_format,
+            "divergence",
+        );
+        let curl = GpuTexture::new(device, sim_width, sim_height, sim_depth, tex_format, "curl");
+        let scratch_dye = GpuTexture::new(
+            device,
+            dye_width,
+            dye_height,
+            dye_depth,
+            tex_format,
+            "scratch_dye",
+        );
+        let obstacles = PingPongTexture::new(
+            device,
+            sim_width,
+            sim_height,
+            sim_depth,
+            tex_format,
+            "obstacles",
+        );
 
         // --- Splat Compute Pipelines ---
         // Injects Gaussian velocity impulses and dye pigment where the user drags the mouse.
@@ -184,7 +199,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -196,7 +211,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -206,7 +221,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -218,7 +233,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -228,7 +243,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -240,7 +255,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -309,7 +324,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -320,7 +335,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -332,7 +347,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -342,7 +357,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -353,7 +368,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -447,7 +462,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -459,7 +474,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -469,7 +484,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -537,7 +552,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -548,7 +563,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -560,7 +575,7 @@ impl FluidSolver {
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
                             format: tex_format,
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
                     },
@@ -570,7 +585,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -674,7 +689,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -685,7 +700,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -696,7 +711,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -707,18 +722,18 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
                     },
-                    // @binding(5): Scalar 2D curl / vorticity texture (`curl`)
+                    // @binding(5): Scalar 2D/3D curl / vorticity texture (`curl`)
                     wgpu::BindGroupLayoutEntry {
                         binding: 5,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -729,7 +744,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -810,7 +825,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -820,7 +835,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -830,7 +845,7 @@ impl FluidSolver {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
+                            view_dimension: wgpu::TextureViewDimension::D3,
                             multisampled: false,
                         },
                         count: None,
@@ -865,10 +880,25 @@ impl FluidSolver {
                 cache: None,
             });
 
+        let particles_render_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particles_render_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
         let particles_render_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("particles_render_layout"),
-                bind_group_layouts: &[],
+                bind_group_layouts: &[&particles_render_bgl],
                 push_constant_ranges: &[],
             });
 
@@ -953,6 +983,7 @@ impl FluidSolver {
             particle_buffer,
             particles_compute_bgl,
             particles_compute_pipeline,
+            particles_render_bgl,
             particles_render_pipeline,
             render_bind_group_layout,
             render_pipeline,
@@ -962,7 +993,6 @@ impl FluidSolver {
     /// Resets all fluid textures (`velocity`, `dye`, `pressure`, `divergence`, and `curl`) to zero,
     /// preserving any painted or preset `obstacles`.
     pub fn clear(&self, queue: &wgpu::Queue) {
-        // Rgba32Float has 4 channels * 4 bytes (f32) = 16 bytes per texel.
         self.velocity.clear(queue, 16);
         self.dye.clear(queue, 16);
         self.pressure.clear(queue, 16);
@@ -976,21 +1006,68 @@ impl FluidSolver {
         self.obstacles.clear(queue, 16);
     }
 
+    /// Reallocates all simulation (`velocity`, `pressure`, `divergence`, `curl`, `obstacles`)
+    /// and dye (`dye`, `scratch_dye`) textures when switching between 3D Volumetric Mode
+    /// (`64×64×64` / `128×128×128`) and 2D Classic Mode (`512×512×1` / `1024×1024×1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_all_grids(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sim_w: u32,
+        sim_h: u32,
+        sim_d: u32,
+        dye_w: u32,
+        dye_h: u32,
+        dye_d: u32,
+    ) {
+        let tex_format = wgpu::TextureFormat::Rgba32Float;
+        self.velocity = PingPongTexture::new(device, sim_w, sim_h, sim_d, tex_format, "velocity");
+        self.pressure = PingPongTexture::new(device, sim_w, sim_h, sim_d, tex_format, "pressure");
+        self.divergence = GpuTexture::new(device, sim_w, sim_h, sim_d, tex_format, "divergence");
+        self.curl = GpuTexture::new(device, sim_w, sim_h, sim_d, tex_format, "curl");
+        self.obstacles = PingPongTexture::new(device, sim_w, sim_h, sim_d, tex_format, "obstacles");
+        self.dye = PingPongTexture::new(device, dye_w, dye_h, dye_d, tex_format, "dye");
+        self.scratch_dye = GpuTexture::new(device, dye_w, dye_h, dye_d, tex_format, "scratch_dye");
+
+        self.params.sim_size = [sim_w as f32, sim_h as f32];
+        self.params.inv_sim_size = [1.0 / sim_w as f32, 1.0 / sim_h as f32];
+        self.params.sim_depth = sim_d.max(1) as f32;
+        self.params.inv_sim_depth = 1.0 / self.params.sim_depth;
+        self.params.dye_size = [dye_w as f32, dye_h as f32];
+        self.params.inv_dye_size = [1.0 / dye_w as f32, 1.0 / dye_h as f32];
+        self.params.dye_depth = dye_d.max(1) as f32;
+        self.params.inv_dye_depth = 1.0 / self.params.dye_depth;
+
+        self.clear(queue);
+        self.clear_obstacles(queue);
+    }
+
     /// Reallocates the high-resolution `dye` and `scratch_dye` textures at a new resolution
-    /// (`new_width × new_height`) without disturbing the `velocity`/`pressure` physics grids.
+    /// (`new_width × new_height × new_depth`) without disturbing the `velocity`/`pressure` physics grids.
     pub fn resize_dye_grid(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         new_width: u32,
         new_height: u32,
+        new_depth: u32,
     ) {
         let tex_format = wgpu::TextureFormat::Rgba32Float;
-        self.dye = PingPongTexture::new(device, new_width, new_height, tex_format, "dye");
-        self.scratch_dye =
-            GpuTexture::new(device, new_width, new_height, tex_format, "scratch_dye");
+        self.dye =
+            PingPongTexture::new(device, new_width, new_height, new_depth, tex_format, "dye");
+        self.scratch_dye = GpuTexture::new(
+            device,
+            new_width,
+            new_height,
+            new_depth,
+            tex_format,
+            "scratch_dye",
+        );
         self.params.dye_size = [new_width as f32, new_height as f32];
         self.params.inv_dye_size = [1.0 / new_width as f32, 1.0 / new_height as f32];
+        self.params.dye_depth = new_depth.max(1) as f32;
+        self.params.inv_dye_depth = 1.0 / self.params.dye_depth;
         self.dye.clear(queue, 16);
         self.scratch_dye.clear(queue, 16);
     }
@@ -1012,8 +1089,10 @@ impl FluidSolver {
 
         let sim_wg_x = self.velocity.width.div_ceil(8);
         let sim_wg_y = self.velocity.height.div_ceil(8);
+        let sim_wg_z = self.velocity.depth.max(1);
         let dye_wg_x = self.dye.width.div_ceil(8);
         let dye_wg_y = self.dye.height.div_ceil(8);
+        let dye_wg_z = self.dye.depth.max(1);
 
         // Pass 1a: Paint or erase solid obstacles if the user is dragging in obstacle brush mode.
         if self.params.splat_active != 0 && self.params.obstacle_brush_mode != 0 {
@@ -1059,14 +1138,12 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.paint_obstacles_pipeline);
                 cpass.set_bind_group(0, &paint_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
             }
             self.obstacles.swap();
         }
 
         // Pass 1b: Splat / Source Inflow / Drain Absorption / Foam Accretion pass.
-        // Runs every frame so user-painted Sources (`obs.y > 0`) and Drains (`obs.y < 0`)
-        // remain active in all presets alongside mouse pouring.
         {
             let splat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("splat_bg"),
@@ -1111,11 +1188,11 @@ impl FluidSolver {
 
                 cpass.set_pipeline(&self.splat_vel_pipeline);
                 cpass.set_bind_group(0, &splat_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
 
                 cpass.set_pipeline(&self.splat_dye_pipeline);
                 cpass.set_bind_group(0, &splat_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
             }
 
             self.velocity.swap();
@@ -1163,14 +1240,12 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.buoyancy_pipeline);
                 cpass.set_bind_group(0, &buoyancy_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
             }
             self.velocity.swap();
         }
 
         // Pass 2: Vorticity Confinement (`compute_curl` + `apply_vorticity`).
-        // Always compute `curl` if either Vorticity Confinement is enabled OR the user is viewing
-        // the `Curl` debug visualization mode.
         if self.enable_vorticity_confinement || self.params.display_mode == DisplayMode::Curl as u32
         {
             let curl_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1207,7 +1282,7 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.curl_pipeline);
                 cpass.set_bind_group(0, &curl_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
             }
 
             if self.enable_vorticity_confinement && self.params.vorticity_strength > 0.0 {
@@ -1245,15 +1320,13 @@ impl FluidSolver {
                     });
                     cpass.set_pipeline(&self.vorticity_pipeline);
                     cpass.set_bind_group(0, &vort_bg, &[]);
-                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
                 }
                 self.velocity.swap();
             }
         }
 
         // Pass 3: Velocity Self-Advection + Kinematic & Bingham Yield-Stress Viscosity.
-        // Binds `dye.read` at @binding(4) (`phi_hat_in`) so `advect_velocity` can evaluate
-        // concentration-dependent foam yield viscosity $\nu(\phi, \|\nabla \mathbf{u}\|)$.
         if self.enable_velocity_advection {
             let advect_vel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("advect_vel_bg"),
@@ -1292,23 +1365,20 @@ impl FluidSolver {
             });
             cpass.set_pipeline(&self.advect_vel_pipeline);
             cpass.set_bind_group(0, &advect_vel_bg, &[]);
-            cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+            cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
             drop(cpass);
             self.velocity.swap();
         }
 
         // Passes 4–6: Divergence, Poisson Pressure Solver (Red-Black SOR or Jacobi), and Projection.
         if self.enable_pressure_projection {
-            // Pass 4: Velocity Divergence ($\nabla \cdot \mathbf{u}^*$).
             self.dispatch_divergence(device, encoder, "divergence_pre_project_pass");
 
-            // Pass 5: Iterative Poisson Pressure Solver ($\nabla^2 p = \nabla \cdot \mathbf{u}^*$).
             if !self.warm_start_pressure {
                 self.pressure.read.clear(queue, 16);
             }
 
             if self.enable_sor_pressure {
-                // Red-Black Gauss-Seidel / SOR: each sweep pairs a Red pass with a Black pass.
                 let sweeps = self.jacobi_iterations.div_ceil(2);
                 for _ in 0..sweeps {
                     for pipeline in [&self.sor_red_pipeline, &self.sor_black_pipeline] {
@@ -1353,7 +1423,7 @@ impl FluidSolver {
                         });
                         cpass.set_pipeline(pipeline);
                         cpass.set_bind_group(0, &sor_bg, &[]);
-                        cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                        cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
                         drop(cpass);
                         self.pressure.swap();
                     }
@@ -1399,13 +1469,12 @@ impl FluidSolver {
                     });
                     cpass.set_pipeline(&self.jacobi_pipeline);
                     cpass.set_bind_group(0, &jacobi_bg, &[]);
-                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                    cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
                     drop(cpass);
                     self.pressure.swap();
                 }
             }
 
-            // Pass 6: Pressure Gradient Subtraction ($\mathbf{u}^{n+1} = \mathbf{u}^* - \nabla p$).
             let project_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("project_bg"),
                 layout: &self.pressure_project_bind_group_layout,
@@ -1440,7 +1509,7 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.project_pipeline);
                 cpass.set_bind_group(0, &project_bg, &[]);
-                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, sim_wg_z);
             }
             self.velocity.swap();
         }
@@ -1522,11 +1591,11 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.advect_dye_pred_pipeline);
                 cpass.set_bind_group(0, &pred_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
 
                 cpass.set_pipeline(&self.maccormack_dye_pipeline);
                 cpass.set_bind_group(0, &corr_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
             } else {
                 let advect_dye_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("advect_dye_bg"),
@@ -1565,14 +1634,10 @@ impl FluidSolver {
                 });
                 cpass.set_pipeline(&self.advect_dye_pipeline);
                 cpass.set_bind_group(0, &advect_dye_bg, &[]);
-                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
             }
             self.dye.swap();
 
-            // Pass 7b: Universal Conservative Finite-Volume Richardson-Zaki Drift-Flux & Capillary Drainage.
-            // Runs 2 substeps per frame whenever `bubble_slip_velocity > 0.0` so rising micro-bubbles
-            // strictly conserve mass, deplete along outward-sloping walls (Boycott effect), and jam
-            // at the top ceiling into a downward-propagating kinematic shock (the creamy foam head!).
             if self.params.bubble_slip_velocity > 0.0 {
                 for _ in 0..2 {
                     let drift_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1616,7 +1681,7 @@ impl FluidSolver {
                     });
                     cpass.set_pipeline(&self.drift_flux_dye_pipeline);
                     cpass.set_bind_group(0, &drift_bg, &[]);
-                    cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                    cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, dye_wg_z);
                     drop(cpass);
                     self.dye.swap();
                 }
@@ -1703,7 +1768,7 @@ impl FluidSolver {
         cpass.dispatch_workgroups(
             self.velocity.width.div_ceil(8),
             self.velocity.height.div_ceil(8),
-            1,
+            self.velocity.depth.max(1),
         );
     }
 
@@ -1788,7 +1853,16 @@ impl FluidSolver {
         // Overlay sub-grid Lagrangian tracer particles if enabled.
         let active_particles = self.params.particle_count.min(MAX_PARTICLES);
         if active_particles > 0 {
+            let particles_render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particles_render_bg"),
+                layout: &self.particles_render_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buffer.as_entire_binding(),
+                }],
+            });
             rpass.set_pipeline(&self.particles_render_pipeline);
+            rpass.set_bind_group(0, &particles_render_bg, &[]);
             rpass.set_vertex_buffer(0, self.particle_buffer.slice(..));
             rpass.draw(0..active_particles, 0..1);
         }
@@ -1800,7 +1874,7 @@ mod tests {
     use super::*;
 
     /// Headless GPU test that compiles all WGSL shaders and validates bind group layouts
-    /// against `wgpu`'s Naga shader translator.
+    /// against `wgpu`'s Naga shader translator in both 2D (`depth = 1`) and 3D (`depth = 8`).
     #[test]
     fn verify_wgsl_shaders_compile() {
         let instance = wgpu::Instance::default();
@@ -1818,12 +1892,18 @@ mod tests {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
                 .expect("Failed to create test device");
 
-        let mut solver =
-            FluidSolver::new(&device, wgpu::TextureFormat::Bgra8Unorm, 64, 64, 128, 128);
+        let mut solver = FluidSolver::new(
+            &device,
+            wgpu::TextureFormat::Bgra8Unorm,
+            32,
+            32,
+            8,
+            64,
+            64,
+            8,
+        );
         solver.clear(&queue);
 
-        // Encode and submit a full simulation step (including splat + advection passes)
-        // to verify there are no wgpu bind group or dispatch validation errors.
         solver.params.splat_active = 1;
         solver.params.splat_vel = [50.0, -25.0];
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

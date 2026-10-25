@@ -26,17 +26,13 @@
 // at the domain walls.
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var pressure_in: texture_2d<f32>;
-@group(0) @binding(2) var div_in: texture_2d<f32>;
-@group(0) @binding(3) var pressure_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(4) var obs_in: texture_2d<f32>;
+@group(0) @binding(1) var pressure_in: texture_3d<f32>;
+@group(0) @binding(2) var div_in: texture_3d<f32>;
+@group(0) @binding(3) var pressure_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(4) var obs_in: texture_3d<f32>;
 
-// Samples pressure at `neighbor_coords`, enforcing:
-// - Dirichlet reservoir pressure head ($P_{\text{head}}$ at $x = -1$, $0$ at $x = W$) in `RiverRocks` mode,
-// - Homogeneous Neumann boundary condition ($\partial p / \partial \mathbf{n} = 0$, returning `p_center`)
-//   at solid obstacles and closed box walls.
-fn sample_pressure_boundary(neighbor_coords: vec2<i32>, p_center: f32) -> f32 {
-    let dims = vec2<i32>(params.sim_size);
+fn sample_pressure_boundary(neighbor_coords: vec3<i32>, p_center: f32) -> f32 {
+    let dims = vec3<i32>(sim_dims());
     if params.scenario_mode == 1u {
         if neighbor_coords.x < 0 {
             let drag = max(1.0 - params.velocity_dissipation, 0.002);
@@ -46,30 +42,34 @@ fn sample_pressure_boundary(neighbor_coords: vec2<i32>, p_center: f32) -> f32 {
             return 0.0;
         }
     }
-    let clamped = clamp_coords(neighbor_coords, params.sim_size);
+    let clamped = clamp_coords_3d(neighbor_coords, sim_dims());
     if is_obstacle_solid(textureLoad(obs_in, clamped, 0)) {
         return p_center;
     }
     return textureLoad(pressure_in, clamped, 0).x;
 }
 
-fn compute_jacobi_relaxation(coords: vec2<i32>) -> f32 {
+fn compute_jacobi_relaxation(coords: vec3<i32>) -> f32 {
     let p_center = textureLoad(pressure_in, coords, 0).x;
-    let p_left   = sample_pressure_boundary(coords - vec2<i32>(1, 0), p_center);
-    let p_right  = sample_pressure_boundary(coords + vec2<i32>(1, 0), p_center);
-    let p_bottom = sample_pressure_boundary(coords - vec2<i32>(0, 1), p_center);
-    let p_top    = sample_pressure_boundary(coords + vec2<i32>(0, 1), p_center);
+    let p_left   = sample_pressure_boundary(coords - vec3<i32>(1, 0, 0), p_center);
+    let p_right  = sample_pressure_boundary(coords + vec3<i32>(1, 0, 0), p_center);
+    let p_bottom = sample_pressure_boundary(coords - vec3<i32>(0, 1, 0), p_center);
+    let p_top    = sample_pressure_boundary(coords + vec3<i32>(0, 1, 0), p_center);
+    let div      = textureLoad(div_in, coords, 0).x;
 
-    let div = textureLoad(div_in, coords, 0).x;
+    if is_3d_mode() {
+        let p_back  = sample_pressure_boundary(coords - vec3<i32>(0, 0, 1), p_center);
+        let p_front = sample_pressure_boundary(coords + vec3<i32>(0, 0, 1), p_center);
+        return (p_left + p_right + p_bottom + p_top + p_back + p_front - div) / 6.0;
+    }
     return 0.25 * (p_left + p_right + p_bottom + p_top - div);
 }
 
-// Standard synchronous Jacobi relaxation pass ($\omega = 1.0$, updates all cells simultaneously).
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<i32>(params.sim_size);
-    let coords = vec2<i32>(id.xy);
-    if coords.x >= dims.x || coords.y >= dims.y {
+    let dims = vec3<i32>(sim_dims());
+    let coords = vec3<i32>(id);
+    if coords.x >= dims.x || coords.y >= dims.y || coords.z >= dims.z {
         return;
     }
 
@@ -83,18 +83,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(pressure_out, coords, vec4<f32>(p_new, 0.0, 0.0, 1.0));
 }
 
-// Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) — RED pass (`(x + y) & 1 == 0`).
-// Updates Red checkerboard cells using over-relaxation $\omega \in [1.0, 1.85]$:
-//
-// $$p_{\text{SOR}} = (1 - \omega) p_{\text{center}} + \omega \, p_{\text{Jacobi}}$$
-//
-// while copying Black cells unchanged. Followed immediately by `sor_black_main`, which reads
-// the freshly updated Red neighbors in the same iteration ($5\times$–$10\times$ faster convergence!).
 @compute @workgroup_size(8, 8, 1)
 fn sor_red_main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<i32>(params.sim_size);
-    let coords = vec2<i32>(id.xy);
-    if coords.x >= dims.x || coords.y >= dims.y {
+    let dims = vec3<i32>(sim_dims());
+    let coords = vec3<i32>(id);
+    if coords.x >= dims.x || coords.y >= dims.y || coords.z >= dims.z {
         return;
     }
 
@@ -105,7 +98,7 @@ fn sor_red_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let p_center = textureLoad(pressure_in, coords, 0).x;
-    if ((coords.x + coords.y) & 1) == 0 {
+    if ((coords.x + coords.y + coords.z) & 1) == 0 {
         let p_jacobi = compute_jacobi_relaxation(coords);
         let p_sor = mix(p_center, p_jacobi, params.sor_omega);
         textureStore(pressure_out, coords, vec4<f32>(p_sor, 0.0, 0.0, 1.0));
@@ -114,12 +107,11 @@ fn sor_red_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) — BLACK pass (`(x + y) & 1 == 1`).
 @compute @workgroup_size(8, 8, 1)
 fn sor_black_main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<i32>(params.sim_size);
-    let coords = vec2<i32>(id.xy);
-    if coords.x >= dims.x || coords.y >= dims.y {
+    let dims = vec3<i32>(sim_dims());
+    let coords = vec3<i32>(id);
+    if coords.x >= dims.x || coords.y >= dims.y || coords.z >= dims.z {
         return;
     }
 
@@ -130,7 +122,7 @@ fn sor_black_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let p_center = textureLoad(pressure_in, coords, 0).x;
-    if ((coords.x + coords.y) & 1) == 1 {
+    if ((coords.x + coords.y + coords.z) & 1) == 1 {
         let p_jacobi = compute_jacobi_relaxation(coords);
         let p_sor = mix(p_center, p_jacobi, params.sor_omega);
         textureStore(pressure_out, coords, vec4<f32>(p_sor, 0.0, 0.0, 1.0));

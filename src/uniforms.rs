@@ -235,16 +235,45 @@ pub struct SimParams {
     pub enable_rk2: u32,
     /// Number of active sub-grid Lagrangian tracer particles to render (`0` when disabled).
     pub particle_count: u32,
-    /// Monotonically increasing frame counter used for particle seeding and animation.
+    /// Monotonically increasing frame counter used for particle seeding and wave animation.
     pub frame_counter: u32,
+
+    // --- 16-byte block 11 (bytes 160..176): 3D / 2D Z-Axis Grid Dimensions ---
+    /// Simulation grid depth in voxels (`1.0` in 2D Classic mode, e.g. `64.0` in 3D Volumetric mode).
+    pub sim_depth: f32,
+    /// Reciprocal simulation grid depth (`1.0 / sim_depth`).
+    pub inv_sim_depth: f32,
+    /// Dye grid depth in voxels (`1.0` in 2D Classic mode, e.g. `128.0` in 3D Volumetric mode).
+    pub dye_depth: f32,
+    /// Reciprocal dye grid depth (`1.0 / dye_depth`).
+    pub inv_dye_depth: f32,
+
+    // --- 16-byte block 12 (bytes 176..192): 3D Orbit Camera & 3D Interaction ---
+    /// Horizontal orbit camera azimuth angle in radians.
+    pub camera_yaw: f32,
+    /// Vertical orbit camera elevation angle in radians.
+    pub camera_pitch: f32,
+    /// Orbit camera distance from the volume center `(0.5, 0.5, 0.5)`.
+    pub camera_distance: f32,
+    /// Normalized Z coordinate (`[0.0, 1.0]`) of the 3D mouse interaction brush.
+    pub splat_pos_z: f32,
 }
 
-// Compile-time check guaranteeing our Rust struct matches the 160-byte WGSL uniform layout.
-const _: () = assert!(std::mem::size_of::<SimParams>() == 160);
+// Compile-time check guaranteeing our Rust struct matches the 192-byte WGSL uniform layout.
+const _: () = assert!(std::mem::size_of::<SimParams>() == 192);
 
 impl SimParams {
     /// Creates a [`SimParams`] initialized with sensible default physical constants for the given grid sizes.
-    pub fn new(sim_width: u32, sim_height: u32, dye_width: u32, dye_height: u32) -> Self {
+    pub fn new(
+        sim_width: u32,
+        sim_height: u32,
+        sim_depth: u32,
+        dye_width: u32,
+        dye_height: u32,
+        dye_depth: u32,
+    ) -> Self {
+        let sim_d = sim_depth.max(1) as f32;
+        let dye_d = dye_depth.max(1) as f32;
         Self {
             sim_size: [sim_width as f32, sim_height as f32],
             inv_sim_size: [1.0 / sim_width as f32, 1.0 / sim_height as f32],
@@ -265,7 +294,7 @@ impl SimParams {
             splat_pos: [0.5, 0.5],
             splat_vel: [0.0, 0.0],
             splat_color: [0.95, 0.72, 0.38, 1.0],
-            splat_radius: 0.025,
+            splat_radius: 0.04,
             splat_active: 0,
             scenario_mode: 0,
             // Bit 0 (1): f32 software bilerp; Bit 1 (2): show on-screen source/drain/cursor markers.
@@ -284,6 +313,16 @@ impl SimParams {
             enable_rk2: 1,
             particle_count: 65536,
             frame_counter: 0,
+
+            sim_depth: sim_d,
+            inv_sim_depth: 1.0 / sim_d,
+            dye_depth: dye_d,
+            inv_dye_depth: 1.0 / dye_d,
+
+            camera_yaw: -0.45,
+            camera_pitch: 0.36,
+            camera_distance: 1.55,
+            splat_pos_z: 0.5,
         }
     }
 }

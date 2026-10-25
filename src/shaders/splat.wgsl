@@ -2,25 +2,25 @@
 // at the cursor position when the user drags the mouse.
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var vel_in: texture_2d<f32>;
-@group(0) @binding(2) var vel_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(3) var dye_in: texture_2d<f32>;
-@group(0) @binding(4) var dye_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(5) var obs_in: texture_2d<f32>;
-@group(0) @binding(6) var obs_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var vel_in: texture_3d<f32>;
+@group(0) @binding(2) var vel_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(3) var dye_in: texture_3d<f32>;
+@group(0) @binding(4) var dye_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(5) var obs_in: texture_3d<f32>;
+@group(0) @binding(6) var obs_out: texture_storage_3d<rgba32float, write>;
 
-// Evaluates an isotropic 2D Gaussian falloff $\exp(-\|x - c\|^2 / r^2)$,
-// correcting for aspect ratio so the brush remains circular even on non-square grids.
-fn gaussian_splat(uv: vec2<f32>, center: vec2<f32>, radius: f32, aspect: f32) -> f32 {
-    var diff = uv - center;
+// Evaluates an isotropic 2D/3D Gaussian falloff $\exp(-\|\mathbf{x} - \mathbf{c}\|^2 / r^2)$.
+fn gaussian_splat_3d(uvw: vec3<f32>, center: vec3<f32>, radius: f32, aspect: f32) -> f32 {
+    var diff = uvw - center;
     diff.x *= aspect;
+    if !is_3d_mode() {
+        diff.z = 0.0;
+    }
     let dist_sq = dot(diff, diff);
     return exp(-dist_sq / max(radius * radius, 1e-6));
 }
 
 // Computes the shortest aspect-corrected vector from point `p` to the line segment `[a, b]`.
-// Using a capsule segment instead of a point circle ensures that dragging the mouse produces
-// a single continuous, flat-topped stone ridge rather than a beaded string of separate peaks.
 fn vector_to_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, aspect: f32) -> vec2<f32> {
     let pa = vec2<f32>((p.x - a.x) * aspect, p.y - a.y);
     let ba = vec2<f32>((b.x - a.x) * aspect, b.y - a.y);
@@ -32,43 +32,37 @@ fn vector_to_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, aspect: f32) -> v
     return pa - ba * h;
 }
 
-// Paints or erases continuous capsule-segment rock ridges (`obs_in` -> `obs_out`) when
-// `params.splat_active != 0u` and `params.obstacle_brush_mode` is `1` (Paint) or `2` (Erase).
-// When `obstacle_brush_mode != 0u`, `params.splat_vel` carries the previous smoothed cursor UV `a`
-// and `params.splat_pos` carries the current smoothed cursor UV `b`.
 @compute @workgroup_size(8, 8, 1)
 fn paint_obstacles(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<u32>(params.sim_size);
-    if id.x >= dims.x || id.y >= dims.y {
+    let s_dims = vec3<u32>(sim_dims());
+    if id.x >= s_dims.x || id.y >= s_dims.y || id.z >= s_dims.z {
         return;
     }
 
-    let coords = vec2<i32>(id.xy);
+    let coords = vec3<i32>(id);
     var obs = textureLoad(obs_in, coords, 0);
 
     if params.splat_active != 0u && params.obstacle_brush_mode != 0u {
-        let uv = texel_to_uv(coords, params.inv_sim_size);
+        let uvw = texel_to_uvw(coords, inv_sim_dims());
         let aspect = params.sim_size.x * params.inv_sim_size.y;
-        let seg_vec = vector_to_segment(uv, params.splat_vel, params.splat_pos, aspect);
-        let dist = length(seg_vec);
+        let seg_vec = vector_to_segment(uvw.xy, params.splat_vel, params.splat_pos, aspect);
+        let dz = select(0.0, (uvw.z - params.splat_pos_z) * 0.45, is_3d_mode());
+        let dist = sqrt(dot(seg_vec, seg_vec) + dz * dz);
         let brush_r = params.splat_radius * 1.5;
         let aa_width = params.inv_sim_size.y * 1.5;
 
         if dist <= brush_r + aa_width {
             if params.obstacle_brush_mode == 1u {
-                // Mode 1: Draw Solid Wall / Rock
                 let coverage = smoothstep(brush_r + aa_width, brush_r - aa_width, dist);
                 let norm_r = clamp(dist / max(brush_r, 1e-5), 0.0, 1.0);
-                let n = select(vec2<f32>(0.0), seg_vec / dist, dist > 1e-5);
+                let n = select(vec2<f32>(0.0), seg_vec / max(length(seg_vec), 1e-5), length(seg_vec) > 1e-5);
                 let dome = sqrt(max(1.0 - norm_r * norm_r, 0.0));
                 if coverage > obs.x || dome > obs.w || obs.y != 0.0 {
                     obs = vec4<f32>(max(obs.x, coverage), 0.0, n.x, max(obs.w, dome));
                 }
             } else if params.obstacle_brush_mode == 2u {
-                // Mode 2: Eraser (clears walls, sources, and drains)
                 obs = vec4<f32>(0.0);
             } else if params.obstacle_brush_mode == 3u && dist <= brush_r {
-                // Mode 3: Draw Liquid Source (Inlet) spraying in the drag direction `(splat_pos - splat_vel)`
                 let drag = params.splat_pos - params.splat_vel;
                 let drag_len = length(drag);
                 var dir = vec2<f32>(1.0, 0.0);
@@ -81,7 +75,6 @@ fn paint_obstacles(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 obs = vec4<f32>(0.0, 1.0, dir.x, dir.y);
             } else if params.obstacle_brush_mode == 4u && dist <= brush_r {
-                // Mode 4: Draw Liquid Drain (Outlet / Sink)
                 obs = vec4<f32>(0.0, -1.0, 0.0, 0.0);
             }
         }
@@ -90,15 +83,14 @@ fn paint_obstacles(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(obs_out, coords, obs);
 }
 
-// Dispatched over the simulation grid (`sim_size`, e.g. 512x512).
 @compute @workgroup_size(8, 8, 1)
 fn splat_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<u32>(params.sim_size);
-    if id.x >= dims.x || id.y >= dims.y {
+    let s_dims = vec3<u32>(sim_dims());
+    if id.x >= s_dims.x || id.y >= s_dims.y || id.z >= s_dims.z {
         return;
     }
 
-    let coords = vec2<i32>(id.xy);
+    let coords = vec3<i32>(id);
     let obs = textureLoad(obs_in, coords, 0);
     if is_obstacle_solid(obs) {
         textureStore(vel_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
@@ -106,57 +98,74 @@ fn splat_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     var vel = textureLoad(vel_in, coords, 0);
-    let uv = texel_to_uv(coords, params.inv_sim_size);
+    let uvw = texel_to_uvw(coords, inv_sim_dims());
 
-    // Painted Liquid Sources (`is_source_cell(obs)`): accelerate fluid in the source's spray direction `obs.zw`.
-    // Note that in `RiverRocks` mode, the left inlet is also backed by the hydrostatic pressure head
-    // in `jacobi.wgsl`, so if the user builds a full dam across the river, back-pressure in `project.wgsl`
-    // opposes and stops the inflow!
     if is_source_cell(obs) && params.scenario_mode != 1u {
         let spray_dir = obs.zw;
         let target_vel = spray_dir * max(params.inflow_velocity, 90.0);
-        vel = vec4<f32>(mix(vel.xy, target_vel, 0.15), 0.0, 1.0);
+        vel = vec4<f32>(mix(vel.xy, target_vel, 0.15), vel.z * 0.85, 1.0);
     }
 
     if params.splat_active != 0u && params.obstacle_brush_mode == 0u {
         let aspect = params.sim_size.x * params.inv_sim_size.y;
-        let weight = gaussian_splat(uv, params.splat_pos, params.splat_radius, aspect);
-        vel = vec4<f32>(vel.xy + params.splat_vel * weight, 0.0, 1.0);
+        let center = vec3<f32>(params.splat_pos, params.splat_pos_z);
+        let weight = gaussian_splat_3d(uvw, center, params.splat_radius, aspect);
+        // In 3D mode, also impart a subtle 3D radial/axial swirl component so mouse strokes
+        // excite full 3D vortex rings!
+        let vz_impulse = select(0.0, (uvw.z - params.splat_pos_z) * length(params.splat_vel) * 0.35, is_3d_mode());
+        vel = vec4<f32>(vel.xy + params.splat_vel * weight, vel.z + vz_impulse * weight, 1.0);
     }
 
     textureStore(vel_out, coords, vel);
 }
 
-// Dispatched over the high-resolution dye grid (`dye_size`, e.g. 1024x1024).
 @compute @workgroup_size(8, 8, 1)
 fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = vec2<u32>(params.dye_size);
-    if id.x >= dims.x || id.y >= dims.y {
+    let d_dims = vec3<u32>(dye_dims());
+    if id.x >= d_dims.x || id.y >= d_dims.y || id.z >= d_dims.z {
         return;
     }
 
-    let coords = vec2<i32>(id.xy);
-    let uv = texel_to_uv(coords, params.inv_dye_size);
+    let coords = vec3<i32>(id);
+    let uvw = texel_to_uvw(coords, inv_dye_dims());
     var dye = textureLoad(dye_in, coords, 0);
-    let obs_here = bilerp(obs_in, uv, params.sim_size);
+    let obs_here = trilerp(obs_in, uvw, sim_dims());
 
-    // Painted Drain Cells (`is_drain_cell(obs_here)`): absorb arriving dye so fluid visibly exits into the drain!
     if is_drain_cell(obs_here) {
         dye *= 0.65;
     }
 
-    // Painted Source Cells (`is_source_cell(obs_here)`): inject dye/milk/bubbles into the flow,
-    // gated by forward velocity so a dammed source stops feeding new dye!
+    // Milestone 13: River Surface Bubbles, Whitewater Foam & Wake Air Entrainment!
+    // In `RiverRocks` mode (`scenario_mode == 1`), when fast river water shears past a solid
+    // boulder (`0.02 < obs_near < 0.48`), turbulent air entrainment nucleates buoyant whitewater
+    // surface foam/bubbles in `dye.a` that ride the wake eddies downstream and gradually pop!
+    if params.scenario_mode == 1u && !is_obstacle_solid(obs_here) {
+        let local_vel = trilerp(vel_in, uvw, sim_dims()).xyz;
+        let speed = length(local_vel);
+        let dx_o = vec3<f32>(params.inv_sim_size.x * 2.5, 0.0, 0.0);
+        let dy_o = vec3<f32>(0.0, params.inv_sim_size.y * 2.5, 0.0);
+        let obs_neighbor = max(
+            trilerp(obs_in, uvw - dx_o, sim_dims()).x,
+            max(trilerp(obs_in, uvw + dy_o, sim_dims()).x, trilerp(obs_in, uvw - dy_o, sim_dims()).x),
+        );
+        if obs_neighbor > 0.15 && speed > 55.0 {
+            let wake_foam = clamp((speed - 55.0) * 0.0025, 0.0, 0.18) * smoothstep(0.15, 0.45, obs_neighbor);
+            dye.a = clamp(dye.a + wake_foam, 0.0, 1.0);
+            dye = vec4<f32>(mix(dye.rgb, vec3<f32>(0.92, 0.96, 1.0), wake_foam * 0.65), dye.a);
+        }
+        // Whitewater surface bubbles slowly pop as they travel downstream (`dye.a *= 0.992`).
+        dye.a *= 0.992;
+    }
+
     if is_source_cell(obs_here) {
-        let local_vel = bilerp(vel_in, uv, params.sim_size).xy;
+        let local_vel = trilerp(vel_in, uvw, sim_dims()).xy;
         let spray_dir = select(vec2<f32>(1.0, 0.0), normalize(obs_here.zw), length(obs_here.zw) > 0.1);
         let forward_speed = dot(local_vel, spray_dir);
         let flow_gate = clamp(forward_speed / max(params.inflow_velocity * 0.4, 15.0), 0.0, 1.0);
 
-        if params.scenario_mode == 1u && uv.x < 0.03 {
-            // River with Rocks preset inlet: 7 contrasting streamline ribbons
+        if params.scenario_mode == 1u && uvw.x < 0.03 {
             if flow_gate > 0.01 {
-                let band_coord = uv.y * 9.0;
+                let band_coord = uvw.y * 9.0;
                 let band_idx = i32(floor(band_coord));
                 let band_frac = fract(band_coord);
                 let profile = smoothstep(0.18, 0.32, band_frac) * (1.0 - smoothstep(0.68, 0.82, band_frac));
@@ -170,24 +179,22 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
                     if band_idx == 4 {
                         stream_col = vec3<f32>(0.25, 0.92, 0.62);
                     }
-                    target_dye = vec4<f32>(stream_col * profile * 1.15, 1.0);
+                    target_dye = vec4<f32>(stream_col * profile * 1.15, 0.0);
                 }
                 dye = mix(dye, target_dye, flow_gate * 0.35);
             }
-        } else if params.scenario_mode == 2u {
-            // Guinness mode source: emits nitrogen micro-bubbles (`.a`)
+        } else if params.bubble_slip_velocity > 0.0 {
             dye.a = mix(dye.a, 1.0, 0.25);
         } else {
-            // Custom user-painted source (or Milk in Coffee spout): emits `params.splat_color`
             dye = mix(dye, params.splat_color, max(flow_gate, 0.25) * 0.30);
         }
     }
 
     if params.splat_active != 0u && params.obstacle_brush_mode == 0u {
         let aspect = params.dye_size.x * params.inv_dye_size.y;
-        let weight = gaussian_splat(uv, params.splat_pos, params.splat_radius, aspect);
+        let center = vec3<f32>(params.splat_pos, params.splat_pos_z);
+        let weight = gaussian_splat_3d(uvw, center, params.splat_radius, aspect);
         if params.bubble_slip_velocity > 0.0 {
-            // When dispersed bubble drift-flux is active, mouse pouring injects dispersed phase (`.a`).
             dye.a = clamp(dye.a + weight * 0.45, 0.0, 1.0);
         } else {
             dye = clamp(dye + params.splat_color * weight, vec4<f32>(0.0), vec4<f32>(4.0));
