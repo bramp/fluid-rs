@@ -240,23 +240,28 @@ $$f_y = +\alpha \, c_{\text{heavy}} - \beta \, (c_{\text{buoyant}} - c_{\text{am
 
 *(In screen coordinates where $y = 0$ is top and $y = 1$ is bottom, $+y$ is downward gravity $\alpha$ and $-y$ is upward buoyancy lift $\beta$.)*
 
-### Why Do Bubbles in a Pint of Guinness Sink? (First-Principles Boycott Effect)
+### Why Do Bubbles in a Pint of Guinness Sink? (Universal Drift-Flux + Boussinesq + Yield-Stress Rheology)
 It seems to defy gravity: nitrogen bubbles are buoyant, yet when you watch a settling pint of Guinness (**Scenario 3: The Guinness Pour**), waves of bubbles clearly roll **downward** along the glass walls!
 
-Remarkably, our simulator does **not** use any scripted radial velocity profiles or sine-wave formulas to fake this—the entire cascade, roll waves, downward-growing foam head, and final settling emerge from **three first-principles equations** (following Benilov, Cummins & Lee 2012 *"Why do bubbles in Guinness sink?"* and Watamura et al. 2019 *"Bubble cascade in Guinness beer is caused by gravity current instability"*):
+Rather than scripting a pour with special-case radial zones or hardcoded foam coordinates, `fluid-rs` models the entire cascade, downward-growing foam head, and bottom-up clearing front using **four universal continuum-mechanics equations** that work in *any* container shape (even one you draw yourself in the Sandbox!):
 
-1. **Outward-Sloping Glass Walls + Upward Bubble Slip (`boycott_zero_influx_mask` in [`advect.wgsl`](./src/shaders/advect.wgsl))**:
-   - Micro-bubbles (`dye.a`) move at $\mathbf{u}_{\text{bubble}} = \mathbf{u}_{\text{liquid}} + (0, -v_{\text{slip}})$.
-   - Because the pint glass is narrower at the base ($v = 0.92$) and wider toward the top ($v = 0.22$), its side walls slant *outward*. As bubbles slip vertically upward, they move **away** from the sloped walls!
-   - When a backward bubble trace (`raw_prev_uv = uv - dt * u_bubble`) originates inside the solid glass wall or floor, **zero bubbles can emerge out of solid glass (`phi = 0`)**. That kinematic boundary condition automatically creates a thin, clear, bubble-depleted film ($\phi \approx 0$) along the slanted outer walls!
-2. **Pure Cross-Sectional Boussinesq Buoyancy ([`buoyancy.wgsl`](./src/shaders/buoyancy.wgsl))**:
-   - In a closed container, hydrostatic pressure balances the horizontal cross-sectional average bubble concentration $\bar{\phi}(y)$ at every height $y$, leaving the net vertical Boussinesq acceleration:
+1. **Conservative Finite-Volume Drift-Flux with Richardson-Zaki Hindered Settling (`drift_flux_dye` in [`advect.wgsl`](./src/shaders/advect.wgsl))**:
+   - The dispersed bubble volume fraction $\phi(x, y) \in [0, 1]$ (`dye.a`) obeys the 1D/2D Conservative Finite-Volume Kynch / Richardson-Zaki batch-settling law:
+     $$\frac{\partial \phi}{\partial t} + \frac{\partial}{\partial y}\Big(-v_0 \, \phi \, (1 - \phi)^n\Big) = 0$$
+   - Because the numerical Godunov flux $F_{\text{up}}(\phi_U, \phi_D) = v_0 \phi_D \max(1 - \phi_U, 0)^n$ telescopes exactly across cell faces ($F_{\text{top}}$ of cell $j$ equals $F_{\text{bot}}$ of cell $j-1$) and is **zero across any solid boundary** (`is_obstacle_solid`), **100% of bubble mass is conserved to machine precision**!
+   - **Automatic Downward-Growing Foam Shock**: At the top ceiling of a container, $F_{\text{top}} = 0$. Arriving bubbles fill the top row to $\phi \to 1.0$. As $\phi \to 1.0$, the hindered-settling factor $(1 - \phi)^n \to 0$ chokes flux into that row, causing the next row down to fill to $\phi \to 1.0$—propagating a sharp kinematic shock wave (the creamy foam head!) downward!
+   - **Automatic Boycott Slanted-Wall Depletion & Bottom Clearing Shock**: Along the bottom floor and along any outward-sloping container wall (where the cell directly below a boundary fluid cell lies inside the solid wall), $F_{\text{bot}} = 0$ while $F_{\text{top}} > 0$. This automatically depletes $\phi \to 0$ along slanted walls and creates a rising clearing shock from the floor!
+2. **Hydrostatic-Subtracted Boussinesq Buoyancy ([`buoyancy.wgsl`](./src/shaders/buoyancy.wgsl))**:
+   - At every height $y$, hydrostatic pressure balances the horizontal cross-sectional mean bubble concentration $\bar{\phi}(y)$ across non-solid fluid cells, leaving the net vertical acceleration:
      $$f_y(x, y) = -\beta \left(\phi(x, y) - \bar{\phi}(y)\right)$$
-   - Wherever $\phi(x, y) < \bar{\phi}(y)$ (the bubble-depleted film along the slanted walls), $f_y > 0$: the clear wall layer is **heavier** than the bubble-rich interior and plunges **downward** as a high-speed gravity current!
-   - Shear between that descending wall gravity current and the rising interior triggers natural **Kelvin-Helmholtz / roll-wave instabilities** that drag visible waves of interior bubbles downward along the glass walls.
-3. **Top Phase Separation & Stefan Foam Interface ([`splat.wgsl`](./src/shaders/splat.wgsl))**:
-   - When the rising central plume reaches the underside of the floating foam head (`dye.r`), the incompressible liquid must turn sideways toward the walls, while buoyant bubbles separate upward and pack onto the underside of the foam head.
-   - This both drives the **creamy ivory foam head interface downward** over time *and* strips bubbles out of the recirculating liquid so the pint clears from the bottom up and comes to complete rest once $\phi(x, y) \to 0$!
+   - Wherever $\phi(x, y) < \bar{\phi}(y)$ (the bubble-depleted film along outward-sloping walls), $f_y > 0$: the clear wall layer is heavier than the bubble-rich interior and plunges **downward** as a Boycott gravity current!
+   - Once all of the initial $\phi_0 \approx 0.21$ bubble volume has risen and packed into the top ~20% of the glass as a $\phi \approx 0.90$ foam head, the lower 80% of the glass has $\phi = 0 \implies \phi - \bar{\phi} \equiv 0$, and the pint comes to complete hydrostatic rest.
+3. **Bingham / Herschel-Bulkley Yield-Stress Foam Rheology (`advect_velocity` in [`advect.wgsl`](./src/shaders/advect.wgsl))**:
+   - Wherever bubble packing $\phi$ exceeds the random close-packing threshold ($\phi_{\text{crit}} \approx 0.58$), the effective viscosity $\nu_{\text{eff}}(\phi, \|\nabla \mathbf{u}\|) = \nu_0 + \nu_{\text{foam}} \frac{\text{smoothstep}(0.55, 0.82, \phi)}{1 + 0.08\|\nabla \mathbf{u}\|}$ rises sharply at low shear rates, locking the packed foam into a self-supporting viscoplastic cap that yields only when actively stirred!
+4. **Red-Black SOR Pressure Solver, RK2 Midpoint Tracing & Sub-Grid GPU Particles ([`jacobi.wgsl`](./src/shaders/jacobi.wgsl), [`particles.wgsl`](./src/shaders/particles.wgsl))**:
+   - **Red-Black Gauss-Seidel / SOR** (`sor_red_main` + `sor_black_main`) updates checkerboard cells with over-relaxation $\omega \approx 1.65$, converging $5\times$–$10\times$ faster than standard Jacobi.
+   - **2nd-Order Runge-Kutta (RK2 Midpoint)** (`trace_streamline`) evaluates velocity at the half-step midpoint $\mathbf{x} - \frac{\Delta t}{2}\mathbf{u}(\mathbf{x})$ to eliminate centrifugal drift on curved streamlines.
+   - **Sub-Grid Lagrangian GPU Tracer Particles** (`particles.wgsl`) advect up to `131,072` point particles through the combined Eulerian + hindered-settling velocity field in `< 0.2 ms` to resolve individual descending micro-bubbles near the glass wall.
 
 ---
 

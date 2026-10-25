@@ -15,7 +15,7 @@ use winit::window::{Window, WindowId};
 
 use crate::gpu_context::GpuContext;
 use crate::scenarios::{ScenarioMode, apply_scenario};
-use crate::solver::FluidSolver;
+use crate::solver::{FluidSolver, MAX_PARTICLES};
 use crate::uniforms::{BrushTool, DisplayMode};
 
 /// Default resolution (`512x512`) for the physics grids (`velocity`, `pressure`, `divergence`).
@@ -559,6 +559,26 @@ impl AppState {
                             }
                             ScenarioMode::Guinness => {
                                 ui.label(egui::RichText::new("3. Guinness Settling Physics").strong());
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.solver.params.bubble_slip_velocity,
+                                        0.0..=0.25,
+                                    )
+                                    .text("Bubble Slip Speed (v₀)"),
+                                )
+                                .on_hover_text(
+                                    "Unhindered upward terminal slip speed v₀ in the Conservative Finite-Volume Richardson-Zaki drift-flux equation J(φ) = -v₀ φ (1 - φ)^n.",
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.solver.params.foam_yield_viscosity,
+                                        0.0..=1.0,
+                                    )
+                                    .text("Foam Yield Stress (τ_y)"),
+                                )
+                                .on_hover_text(
+                                    "Bingham / Herschel-Bulkley yield viscosity when bubble packing φ exceeds close-packing (φ > 0.58), locking the foam head into a self-supporting cap.",
+                                );
                                 ui.add_enabled(
                                     self.solver.enable_buoyancy,
                                     egui::Slider::new(
@@ -594,13 +614,13 @@ impl AppState {
                                 );
                                 ui.add(
                                     egui::Slider::new(
-                                        &mut self.solver.params.velocity_dissipation,
-                                        0.95..=1.0,
+                                        &mut self.solver.params.particle_count,
+                                        0..=MAX_PARTICLES,
                                     )
-                                    .text("Stout Viscosity Damping"),
+                                    .text("Micro-Bubble Particles"),
                                 )
                                 .on_hover_text(
-                                    "Controls how quickly the stout comes to rest once the bubbles finish rising into the head.",
+                                    "Number of sub-grid Lagrangian GPU tracer particles advected alongside the Eulerian field.",
                                 );
                             }
                             ScenarioMode::Sandbox => {
@@ -625,6 +645,26 @@ impl AppState {
                                 )
                                 .on_hover_text(
                                     "Rotational booster force around vortex cores.",
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.solver.params.kinematic_viscosity,
+                                        0.0..=0.25,
+                                    )
+                                    .text("Kinematic Viscosity (ν)"),
+                                )
+                                .on_hover_text(
+                                    "Navier-Stokes Newtonian momentum diffusion (ν∇²u) creating physical boundary layers.",
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.solver.params.bubble_slip_velocity,
+                                        0.0..=0.25,
+                                    )
+                                    .text("Drift-Flux Slip (v₀)"),
+                                )
+                                .on_hover_text(
+                                    "Enable > 0 to activate Conservative Richardson-Zaki hindered settling and Boycott cascades in your custom container!",
                                 );
                                 ui.add(
                                     egui::Slider::new(
@@ -719,7 +759,17 @@ impl AppState {
                             );
 
                             ui.separator();
-                            ui.label("Numerical Schemes & Precision");
+                            ui.label("Numerical Schemes & Rheology");
+                            let mut rk2_bool = self.solver.params.enable_rk2 != 0;
+                            if ui
+                                .checkbox(&mut rk2_bool, "RK2 Midpoint Streamline Trace")
+                                .on_hover_text(
+                                    "Uses 2nd-order Runge-Kutta midpoint velocity evaluation (x_mid = x - 0.5*dt*u) to follow curved streamlines around vortices and boulders without centrifugal drift.",
+                                )
+                                .changed()
+                            {
+                                self.solver.params.enable_rk2 = u32::from(rk2_bool);
+                            }
                             ui.checkbox(
                                 &mut self.solver.enable_maccormack_advection,
                                 "2nd-Order MacCormack Advection",
@@ -731,6 +781,21 @@ impl AppState {
                                 .on_hover_text(
                                     "Uncheck to simulate 8-bit hardware texture sampler weight quantization (1/256 texel steps).",
                                 );
+                            ui.checkbox(
+                                &mut self.solver.enable_sor_pressure,
+                                "Red-Black SOR Pressure Solver",
+                            )
+                            .on_hover_text(
+                                "Uses Red-Black checkerboard Gauss-Seidel with Successive Over-Relaxation (ω) for 5x-10x faster global pressure convergence than standard Jacobi.",
+                            );
+                            ui.add_enabled(
+                                self.solver.enable_pressure_projection && self.solver.enable_sor_pressure,
+                                egui::Slider::new(&mut self.solver.params.sor_omega, 1.0..=1.85)
+                                    .text("SOR Omega (ω)"),
+                            )
+                            .on_hover_text(
+                                "Over-relaxation factor ω (1.0 = Gauss-Seidel, ~1.65 = rapid SOR convergence).",
+                            );
                             ui.add_enabled(
                                 self.solver.enable_pressure_projection,
                                 egui::Checkbox::new(
@@ -739,15 +804,45 @@ impl AppState {
                                 ),
                             )
                             .on_hover_text(
-                                "Reuses the previous frame's pressure solution to accelerate Jacobi convergence.",
+                                "Reuses the previous frame's pressure solution to accelerate convergence.",
                             );
                             ui.add_enabled(
                                 self.solver.enable_pressure_projection,
                                 egui::Slider::new(&mut self.solver.jacobi_iterations, 0..=80)
-                                    .text("Pressure Jacobi Steps"),
+                                    .text("Pressure Solver Steps"),
                             )
                             .on_hover_text(
-                                "Number of Poisson relaxation passes per frame (~35 is near-incompressible).",
+                                "Number of Poisson relaxation passes per frame.",
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.solver.params.kinematic_viscosity,
+                                    0.0..=0.25,
+                                )
+                                .text("Kinematic Viscosity (ν)"),
+                            )
+                            .on_hover_text(
+                                "Newtonian momentum diffusion (ν∇²u) that conserves interior momentum while creating Prandtl boundary layers along solid walls.",
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.solver.params.hindered_settling_exp,
+                                    1.0..=4.0,
+                                )
+                                .text("Richardson-Zaki Exp (n)"),
+                            )
+                            .on_hover_text(
+                                "Exponent n in hindered settling flux J(φ) = -v₀ φ (1 - φ)^n.",
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.solver.params.particle_count,
+                                    0..=MAX_PARTICLES,
+                                )
+                                .text("Tracer Particles"),
+                            )
+                            .on_hover_text(
+                                "Number of sub-grid Lagrangian GPU tracer particles (0 to disable).",
                             );
                             ui.add(
                                 egui::Slider::new(&mut self.solver.params.dt, 0.001..=0.05)

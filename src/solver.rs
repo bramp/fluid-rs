@@ -17,6 +17,9 @@ use crate::uniforms::{DisplayMode, SimParams};
 /// Shared WGSL header (`SimParams` struct and grid coordinate utilities) prepended to every shader.
 const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 
+/// Maximum number of sub-grid Lagrangian tracer particles allocated in the GPU storage/vertex buffer.
+pub const MAX_PARTICLES: u32 = 131_072;
+
 /// Compiles a WGSL shader module by concatenating [`COMMON_WGSL`] with the pass-specific `source`.
 ///
 /// Standard WGSL does not have a preprocessor `#include` directive, so prepending `common.wgsl`
@@ -75,6 +78,8 @@ pub struct FluidSolver {
     pub enable_obstacles: bool,
     /// Toggles Boussinesq buoyancy, gravity, and thermal/Boycott convection (`buoyancy.wgsl`).
     pub enable_buoyancy: bool,
+    /// Toggles Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) vs. standard synchronous Jacobi.
+    pub enable_sor_pressure: bool,
 
     splat_bind_group_layout: wgpu::BindGroupLayout,
     paint_obstacles_pipeline: wgpu::ComputePipeline,
@@ -86,6 +91,7 @@ pub struct FluidSolver {
     advect_dye_pred_pipeline: wgpu::ComputePipeline,
     advect_dye_pipeline: wgpu::ComputePipeline,
     maccormack_dye_pipeline: wgpu::ComputePipeline,
+    drift_flux_dye_pipeline: wgpu::ComputePipeline,
 
     divergence_bind_group_layout: wgpu::BindGroupLayout,
     divergence_pipeline: wgpu::ComputePipeline,
@@ -95,7 +101,14 @@ pub struct FluidSolver {
     curl_pipeline: wgpu::ComputePipeline,
     vorticity_pipeline: wgpu::ComputePipeline,
     jacobi_pipeline: wgpu::ComputePipeline,
+    sor_red_pipeline: wgpu::ComputePipeline,
+    sor_black_pipeline: wgpu::ComputePipeline,
     project_pipeline: wgpu::ComputePipeline,
+
+    particle_buffer: wgpu::Buffer,
+    particles_compute_bgl: wgpu::BindGroupLayout,
+    particles_compute_pipeline: wgpu::ComputePipeline,
+    particles_render_pipeline: wgpu::RenderPipeline,
 
     render_bind_group_layout: wgpu::BindGroupLayout,
     render_pipeline: wgpu::RenderPipeline,
@@ -395,6 +408,16 @@ impl FluidSolver {
                 cache: None,
             });
 
+        let drift_flux_dye_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("drift_flux_dye_pipeline"),
+                layout: Some(&advect_pipeline_layout),
+                module: &advect_shader,
+                entry_point: Some("drift_flux_dye"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         // --- Divergence Compute Pipeline ---
         // Computes $\nabla \cdot \mathbf{u}^*$ from `velocity.read` into `divergence`.
         let divergence_shader = create_shader_with_common(
@@ -598,6 +621,24 @@ impl FluidSolver {
             cache: None,
         });
 
+        let sor_red_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sor_red_pipeline"),
+            layout: Some(&pressure_project_pipeline_layout),
+            module: &jacobi_shader,
+            entry_point: Some("sor_red_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let sor_black_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sor_black_pipeline"),
+            layout: Some(&pressure_project_pipeline_layout),
+            module: &jacobi_shader,
+            entry_point: Some("sor_black_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         let project_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("project_pipeline"),
             layout: Some(&pressure_project_pipeline_layout),
@@ -734,6 +775,141 @@ impl FluidSolver {
             cache: None,
         });
 
+        // --- Sub-Grid Lagrangian GPU Tracer Particles Pipeline ---
+        let particles_shader = create_shader_with_common(
+            device,
+            "particles_shader",
+            include_str!("shaders/particles.wgsl"),
+        );
+
+        let particle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tracer_particles_buffer"),
+            size: (MAX_PARTICLES as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let particles_compute_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particles_compute_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let particles_compute_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("particles_compute_layout"),
+                bind_group_layouts: &[&particles_compute_bgl],
+                push_constant_ranges: &[],
+            });
+
+        let particles_compute_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("particles_compute_pipeline"),
+                layout: Some(&particles_compute_layout),
+                module: &particles_shader,
+                entry_point: Some("step_particles"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
+        let particles_render_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("particles_render_layout"),
+                bind_group_layouts: &[],
+                push_constant_ranges: &[],
+            });
+
+        let particles_render_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particles_render_pipeline"),
+                layout: Some(&particles_render_layout),
+                vertex: wgpu::VertexState {
+                    module: &particles_shader,
+                    entry_point: Some("vs_particle"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        }],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &particles_shader,
+                    entry_point: Some("fs_particle"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::PointList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
         Self {
             params,
             params_buffer,
@@ -753,6 +929,7 @@ impl FluidSolver {
             enable_dye_advection: true,
             enable_obstacles: true,
             enable_buoyancy: true,
+            enable_sor_pressure: true,
             splat_bind_group_layout,
             paint_obstacles_pipeline,
             splat_vel_pipeline,
@@ -762,6 +939,7 @@ impl FluidSolver {
             advect_dye_pred_pipeline,
             advect_dye_pipeline,
             maccormack_dye_pipeline,
+            drift_flux_dye_pipeline,
             divergence_bind_group_layout,
             divergence_pipeline,
             pressure_project_bind_group_layout,
@@ -769,7 +947,13 @@ impl FluidSolver {
             curl_pipeline,
             vorticity_pipeline,
             jacobi_pipeline,
+            sor_red_pipeline,
+            sor_black_pipeline,
             project_pipeline,
+            particle_buffer,
+            particles_compute_bgl,
+            particles_compute_pipeline,
+            particles_render_pipeline,
             render_bind_group_layout,
             render_pipeline,
         }
@@ -822,6 +1006,7 @@ impl FluidSolver {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         self.params.enable_obstacles = u32::from(self.enable_obstacles);
+        self.params.frame_counter = self.params.frame_counter.wrapping_add(1);
         // Upload the updated uniform struct to the GPU before compute passes run.
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
 
@@ -1066,7 +1251,9 @@ impl FluidSolver {
             }
         }
 
-        // Pass 3: Velocity Self-Advection (`velocity.read` advects itself into `velocity.write`).
+        // Pass 3: Velocity Self-Advection + Kinematic & Bingham Yield-Stress Viscosity.
+        // Binds `dye.read` at @binding(4) (`phi_hat_in`) so `advect_velocity` can evaluate
+        // concentration-dependent foam yield viscosity $\nu(\phi, \|\nabla \mathbf{u}\|)$.
         if self.enable_velocity_advection {
             let advect_vel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("advect_vel_bg"),
@@ -1090,7 +1277,7 @@ impl FluidSolver {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
+                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -1110,45 +1297,102 @@ impl FluidSolver {
             self.velocity.swap();
         }
 
-        // Passes 4–6: Divergence, Jacobi Poisson Pressure Solver, and Pressure Projection.
+        // Passes 4–6: Divergence, Poisson Pressure Solver (Red-Black SOR or Jacobi), and Projection.
         if self.enable_pressure_projection {
             // Pass 4: Velocity Divergence ($\nabla \cdot \mathbf{u}^*$).
             self.dispatch_divergence(device, encoder, "divergence_pre_project_pass");
 
-            // Pass 5: Iterative Jacobi Poisson Pressure Solver ($\nabla^2 p = \nabla \cdot \mathbf{u}^*$).
+            // Pass 5: Iterative Poisson Pressure Solver ($\nabla^2 p = \nabla \cdot \mathbf{u}^*$).
             if !self.warm_start_pressure {
                 self.pressure.read.clear(queue, 16);
             }
 
-            for _ in 0..self.jacobi_iterations {
-                let jacobi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("jacobi_bg"),
-                    layout: &self.pressure_project_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.params_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&self.pressure.read.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.divergence.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.pressure.write.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
-                        },
-                    ],
-                });
+            if self.enable_sor_pressure {
+                // Red-Black Gauss-Seidel / SOR: each sweep pairs a Red pass with a Black pass.
+                let sweeps = self.jacobi_iterations.div_ceil(2);
+                for _ in 0..sweeps {
+                    for pipeline in [&self.sor_red_pipeline, &self.sor_black_pipeline] {
+                        let sor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("sor_bg"),
+                            layout: &self.pressure_project_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.params_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &self.pressure.read.view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &self.divergence.view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &self.pressure.write.view,
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &self.obstacles.read.view,
+                                    ),
+                                },
+                            ],
+                        });
 
-                {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("sor_pass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(pipeline);
+                        cpass.set_bind_group(0, &sor_bg, &[]);
+                        cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                        drop(cpass);
+                        self.pressure.swap();
+                    }
+                }
+            } else {
+                for _ in 0..self.jacobi_iterations {
+                    let jacobi_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("jacobi_bg"),
+                        layout: &self.pressure_project_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.params_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pressure.read.view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.divergence.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pressure.write.view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.obstacles.read.view,
+                                ),
+                            },
+                        ],
+                    });
+
                     let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("jacobi_pass"),
                         timestamp_writes: None,
@@ -1156,8 +1400,9 @@ impl FluidSolver {
                     cpass.set_pipeline(&self.jacobi_pipeline);
                     cpass.set_bind_group(0, &jacobi_bg, &[]);
                     cpass.dispatch_workgroups(sim_wg_x, sim_wg_y, 1);
+                    drop(cpass);
+                    self.pressure.swap();
                 }
-                self.pressure.swap();
             }
 
             // Pass 6: Pressure Gradient Subtraction ($\mathbf{u}^{n+1} = \mathbf{u}^* - \nabla p$).
@@ -1323,6 +1568,98 @@ impl FluidSolver {
                 cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
             }
             self.dye.swap();
+
+            // Pass 7b: Universal Conservative Finite-Volume Richardson-Zaki Drift-Flux & Capillary Drainage.
+            // Runs 2 substeps per frame whenever `bubble_slip_velocity > 0.0` so rising micro-bubbles
+            // strictly conserve mass, deplete along outward-sloping walls (Boycott effect), and jam
+            // at the top ceiling into a downward-propagating kinematic shock (the creamy foam head!).
+            if self.params.bubble_slip_velocity > 0.0 {
+                for _ in 0..2 {
+                    let drift_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("drift_flux_bg"),
+                        layout: &self.advect_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.params_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.velocity.read.view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&self.dye.write.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.obstacles.read.view,
+                                ),
+                            },
+                        ],
+                    });
+
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("drift_flux_dye_pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.drift_flux_dye_pipeline);
+                    cpass.set_bind_group(0, &drift_bg, &[]);
+                    cpass.dispatch_workgroups(dye_wg_x, dye_wg_y, 1);
+                    drop(cpass);
+                    self.dye.swap();
+                }
+            }
+        }
+
+        // Pass 8: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`).
+        let active_particles = self.params.particle_count.min(MAX_PARTICLES);
+        if active_particles > 0 {
+            let particles_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particles_compute_bg"),
+                layout: &self.particles_compute_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.velocity.read.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.dye.read.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.obstacles.read.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.particle_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("particles_compute_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.particles_compute_pipeline);
+            cpass.set_bind_group(0, &particles_bg, &[]);
+            cpass.dispatch_workgroups(active_particles.div_ceil(256), 1, 1);
         }
     }
 
@@ -1447,6 +1784,14 @@ impl FluidSolver {
         rpass.set_bind_group(0, &render_bg, &[]);
         // Draw 1 triangle with 3 vertices (vertex_index 0..3); no vertex buffer needed!
         rpass.draw(0..3, 0..1);
+
+        // Overlay sub-grid Lagrangian tracer particles if enabled.
+        let active_particles = self.params.particle_count.min(MAX_PARTICLES);
+        if active_particles > 0 {
+            rpass.set_pipeline(&self.particles_render_pipeline);
+            rpass.set_vertex_buffer(0, self.particle_buffer.slice(..));
+            rpass.draw(0..active_particles, 0..1);
+        }
     }
 }
 

@@ -80,14 +80,15 @@ fluid-rs/
     ├── solver.rs            # FluidSolver compute/render pipelines & headless shader tests
     └── shaders/
         ├── common.wgsl      # Shared SimParams struct, coordinate helpers & f32 bilerp
-        ├── splat.wgsl       # Gaussian impulse, capsule rock painting, river inflow & bubble nucleation
-        ├── buoyancy.wgsl    # Boussinesq gravity, thermal mug convection & Guinness Boycott cascade
+        ├── splat.wgsl       # Gaussian impulse, capsule rock/source/drain painting & river inflow
+        ├── buoyancy.wgsl    # Universal hydrostatic-subtracted Boussinesq buoyancy & mug convection
         ├── vorticity.wgsl   # 2D scalar curl & Vorticity Confinement force shader
-        ├── advect.wgsl      # Semi-Lagrangian, 2nd-order MacCormack, Fickian diffusion & bubble slip
+        ├── advect.wgsl      # RK2 Midpoint, MacCormack, Bingham viscosity & Finite-Volume Drift-Flux
         ├── divergence.wgsl  # Central-difference velocity divergence compute shader
-        ├── jacobi.wgsl      # Iterative Poisson pressure solver compute shader
-        ├── project.wgsl     # Pressure gradient subtraction compute shader
-        └── render.wgsl      # Fullscreen triangle, Milk in Coffee, Guinness Pour & debug views
+        ├── jacobi.wgsl      # Red-Black Gauss-Seidel / SOR & Jacobi Poisson pressure solver
+        ├── project.wgsl     # Pressure gradient subtraction & tangential wall projection
+        ├── particles.wgsl   # Sub-grid Lagrangian GPU tracer particle compute & point-splat shaders
+        └── render.wgsl      # Spectral Beer-Lambert, subsurface scattering, Fresnel & debug views
 ```
 
 ---
@@ -118,7 +119,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 - [x] **Milestone 4**: Vorticity Confinement, MacCormack Advection & "Milk in Coffee" Aesthetics
 - [x] **Milestone 5**: Solid Obstacles & "River with Rocks"
 - [x] **Milestone 6**: Boussinesq Buoyancy, Thermal Convection & "The Guinness Pour"
-- [ ] **Milestone 7**: 2nd-Order Runge-Kutta (RK2 Midpoint) Streamline Tracing
-- [ ] **Milestone 8**: Navier-Stokes Kinematic Viscosity ($\nu \nabla^2 \mathbf{u}$) & Non-Newtonian Foam Viscosity $\nu(\phi)$
-- [ ] **Milestone 9**: Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) Pressure Solver
-- [ ] **Milestone 10**: Conservative Finite-Volume Flux & Richardson-Zaki Hindered Settling ($J(\phi) = -v_0 \phi (1 - \phi)^n$)
+- [x] **Milestone 7**: 2nd-Order Runge-Kutta (RK2 Midpoint) Streamline Tracing
+- [x] **Milestone 8**: Navier-Stokes Kinematic Viscosity ($\nu \nabla^2 \mathbf{u}$) & Bingham Yield-Stress Foam Rheology $\nu(\phi, \|\nabla \mathbf{u}\|)$
+- [x] **Milestone 9**: Red-Black Gauss-Seidel / Successive Over-Relaxation (SOR) Pressure Solver
+- [x] **Milestone 10**: Conservative Finite-Volume Flux & Richardson-Zaki Hindered Settling ($J(\phi) = -v_0 \phi (1 - \phi)^n$)
+- [x] **Milestone 11**: Sub-Grid Lagrangian GPU Tracer Particles (`particles.wgsl`)
+- [x] **Milestone 12**: Spectral Ruby Absorption, Multi-Scale Subsurface Scattering & Nested Dielectric Fresnel Optics

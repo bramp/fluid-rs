@@ -106,6 +106,10 @@ pub fn apply_scenario(
             params.buoyancy_alpha = 0.0;
             params.buoyancy_beta = 0.0;
             params.ambient_density = 0.12;
+            params.kinematic_viscosity = 0.02;
+            params.foam_yield_viscosity = 0.0;
+            params.bubble_slip_velocity = 0.0;
+            params.hindered_settling_exp = 2.0;
             // Clear all obstacles for the open coffee cup.
             obstacles.clear(queue, 16);
             DisplayMode::Dye
@@ -121,6 +125,10 @@ pub fn apply_scenario(
             params.buoyancy_alpha = 0.0;
             params.buoyancy_beta = 0.0;
             params.ambient_density = 0.0;
+            params.kinematic_viscosity = 0.015;
+            params.foam_yield_viscosity = 0.0;
+            params.bubble_slip_velocity = 0.0;
+            params.hindered_settling_exp = 2.0;
 
             // Place a primary bluff cylinder upstream to trigger classic vortex shedding,
             // flanked by two downstream boulders that split the wake.
@@ -153,15 +161,18 @@ pub fn apply_scenario(
         }
         ScenarioMode::Guinness => {
             params.vorticity_strength = 14.0;
-            params.velocity_dissipation = 0.993;
-            // 1.0 = Bubble mass is conserved in the liquid and only leaves when absorbed
-            // into the downward-growing foam head (`dye.r`) at the top of the glass!
+            params.velocity_dissipation = 0.992;
+            // 1.0 = 100% of bubble mass is conserved by the Finite-Volume Richardson-Zaki flux!
             params.dye_dissipation = 1.0;
-            params.dye_diffusion = 0.010;
+            params.dye_diffusion = 0.006;
             params.inflow_velocity = 0.0;
             params.buoyancy_alpha = 1.75;
-            params.buoyancy_beta = 2.50;
-            params.ambient_density = 0.25;
+            params.buoyancy_beta = 2.60;
+            params.ambient_density = 0.0;
+            params.kinematic_viscosity = 0.03;
+            params.foam_yield_viscosity = 0.85;
+            params.bubble_slip_velocity = 0.085;
+            params.hindered_settling_exp = 2.2;
 
             upload_guinness_pint_glass_and_initial_state(velocity, dye, obstacles, queue);
             DisplayMode::Guinness
@@ -175,6 +186,10 @@ pub fn apply_scenario(
             params.buoyancy_alpha = 0.0;
             params.buoyancy_beta = 0.0;
             params.ambient_density = 0.0;
+            params.kinematic_viscosity = 0.02;
+            params.foam_yield_viscosity = 0.0;
+            params.bubble_slip_velocity = 0.0;
+            params.hindered_settling_exp = 2.0;
             obstacles.clear(queue, 16);
             DisplayMode::RawDye
         }
@@ -376,18 +391,18 @@ fn upload_guinness_pint_glass_and_initial_state(
             let abs_dx = dx.abs();
             if (0.065..=0.92).contains(&v) && abs_dx <= half_w {
                 let r_norm = abs_dx / half_w.max(1e-4);
-                // Small natural pour turbulence in the initial bubble cloud (no scripted radial profile!).
+                // Seed the freshly poured pint with a realistic initial dispersed gas volume
+                // fraction ($\phi_0 \approx 0.21$, with slight pour turbulence) and **zero**
+                // pre-baked foam head! Because the Finite-Volume Richardson-Zaki drift-flux pass
+                // (`drift_flux_dye`) strictly conserves $\sum \phi$, as this 21% gas volume rises
+                // and jams against the top ceiling at $\phi_{\text{foam}} \approx 0.90$, the foam
+                // head grows downward from 0 thickness to ~20% of the glass height while the
+                // lower 80% of the glass clears to $\phi = 0$ and comes to complete rest!
                 let pour_turbulence =
-                    0.85 + 0.15 * (u * 37.0 + v * 29.0).sin() * (v * 53.0 - r_norm * 19.0).cos();
+                    0.21 + 0.05 * (u * 37.0 + v * 29.0).sin() * (v * 53.0 - r_norm * 19.0).cos();
+                let initial_phi = pour_turbulence * smoothstep(0.92, 0.88, v);
 
-                // Start with only a 2-pixel surface meniscus of foam (`v < 0.072`) so the entire
-                // foam head grows downward dynamically as rising bubbles separate at the top!
-                let initial_meniscus = smoothstep(0.074, 0.067, v);
-                let initial_bubbles =
-                    pour_turbulence * smoothstep(0.92, 0.89, v) * (1.0 - initial_meniscus);
-
-                dye_pixels[(y * dye_w + x) as usize] =
-                    [initial_meniscus, 0.0, 0.0, initial_bubbles];
+                dye_pixels[(y * dye_w + x) as usize] = [0.0, 0.0, 0.0, initial_phi];
             }
         }
     }

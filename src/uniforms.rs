@@ -213,14 +213,34 @@ pub struct SimParams {
     pub dye_diffusion: f32,
     /// Horizontal laminar inflow velocity (in simulation texels/sec) injected at the left edge in `RiverRocks` mode.
     pub inflow_velocity: f32,
-    /// Mouse interaction mode (`0`: fluid/dye brush, `1`: paint solid rock, `2`: erase solid rock).
+    /// Mouse interaction mode (`0`: fluid/dye brush, `1`: paint solid rock, `2`: erase, `3`: source, `4`: drain).
     pub obstacle_brush_mode: u32,
     /// Non-zero (`1`) when solid obstacle boundary conditions are active.
     pub enable_obstacles: u32,
+
+    // --- 16-byte block 9 (bytes 128..144): Universal Rheology & Drift-Flux ---
+    /// Newtonian kinematic viscosity ($\nu_0 \in [0.0, 0.5]$) for momentum diffusion $\nu_0 \nabla^2 \mathbf{u}$.
+    pub kinematic_viscosity: f32,
+    /// Bingham / Herschel-Bulkley yield-stress viscosity ($\nu_{\text{foam}}$) when volume fraction $\phi > 0.62$.
+    pub foam_yield_viscosity: f32,
+    /// Unhindered upward terminal bubble slip speed $v_0$ (in dye texels/sec) for Richardson-Zaki drift-flux.
+    pub bubble_slip_velocity: f32,
+    /// Exponent $n$ in the Richardson-Zaki hindered settling law $J(\phi) = -v_0 \phi (1 - \phi)^n$.
+    pub hindered_settling_exp: f32,
+
+    // --- 16-byte block 10 (bytes 144..160): Advanced CFD Numerical Controls ---
+    /// Over-relaxation factor $\omega \in [1.0, 1.85]$ for the Red-Black Gauss-Seidel / SOR pressure solver.
+    pub sor_omega: f32,
+    /// Non-zero (`1`) to use 2nd-order Runge-Kutta (RK2 Midpoint) streamline tracing instead of 1st-order Euler.
+    pub enable_rk2: u32,
+    /// Number of active sub-grid Lagrangian tracer particles to render (`0` when disabled).
+    pub particle_count: u32,
+    /// Monotonically increasing frame counter used for particle seeding and animation.
+    pub frame_counter: u32,
 }
 
-// Compile-time check guaranteeing our Rust struct matches the 128-byte WGSL uniform layout.
-const _: () = assert!(std::mem::size_of::<SimParams>() == 128);
+// Compile-time check guaranteeing our Rust struct matches the 160-byte WGSL uniform layout.
+const _: () = assert!(std::mem::size_of::<SimParams>() == 160);
 
 impl SimParams {
     /// Creates a [`SimParams`] initialized with sensible default physical constants for the given grid sizes.
@@ -234,7 +254,7 @@ impl SimParams {
             dt: 1.0 / 60.0,
             vorticity_strength: 22.0,
             velocity_dissipation: 0.996,
-            // 1.0 = 100% of poured milk stays in the cup and mixes into the coffee!
+            // 1.0 = 100% of poured milk/bubbles stay in the container (mass conservation)!
             dye_dissipation: 1.0,
 
             buoyancy_alpha: 0.0,
@@ -254,6 +274,16 @@ impl SimParams {
             inflow_velocity: 135.0,
             obstacle_brush_mode: 0,
             enable_obstacles: 1,
+
+            kinematic_viscosity: 0.02,
+            foam_yield_viscosity: 0.0,
+            bubble_slip_velocity: 0.0,
+            hindered_settling_exp: 2.0,
+
+            sor_omega: 1.65,
+            enable_rk2: 1,
+            particle_count: 65536,
+            frame_counter: 0,
         }
     }
 }

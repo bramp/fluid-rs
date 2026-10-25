@@ -30,6 +30,16 @@ struct SimParams {
     inflow_velocity: f32,
     obstacle_brush_mode: u32,
     enable_obstacles: u32,
+
+    kinematic_viscosity: f32,
+    foam_yield_viscosity: f32,
+    bubble_slip_velocity: f32,
+    hindered_settling_exp: f32,
+
+    sor_omega: f32,
+    enable_rk2: u32,
+    particle_count: u32,
+    frame_counter: u32,
 };
 
 // Returns `true` if `obs` texel represents a solid obstacle and obstacle boundaries are enabled.

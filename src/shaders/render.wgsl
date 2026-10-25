@@ -132,62 +132,86 @@ fn shade_river_rock(uv: vec2<f32>, obs: vec4<f32>) -> vec3<f32> {
     return mix(rock_dark, rock_lit, diff) + rim_moss * 0.4 + vec3<f32>(0.30, 0.34, 0.38) * spec;
 }
 
-// Artistic shader for "The Guinness Pour" (Milestone 6):
-// Renders the two-phase stout:
-// - `dye.r`: Packed creamy ivory foam head that grows downward from the top meniscus as bubbles arrive.
-// - `dye.a`: Suspended golden-tan nitrogen micro-bubble waves cascading in the liquid.
-// - Rich backlit ruby-mahogany stout body and cylindrical 3D glass reflections so the settled
-//   pint looks warm and luminous rather than pitch black.
+// Physically based volumetric optical shader for "The Guinness Pour":
+// 1. **Wavelength-Dependent (Spectral RGB) Beer-Lambert Extinction**:
+//    Roasted barley melanoidins absorb blue ($\sigma_B = 34$) and green ($\sigma_G = 13.5$) light
+//    much more strongly than red ($\sigma_R = 2.2$). Across the cylindrical chord path length $d$,
+//    transmitted light $\mathbf{T} = \exp(-\boldsymbol{\sigma}_a d)$ naturally shifts from deep
+//    velvety black in thick regions to luminous ruby-garnet where light transmits through the glass!
+// 2. **Multi-Scale Multiple Subsurface Scattering (SSS)**:
+//    Evaluates a two-scale diffusion kernel (`phi_near`, `phi_wide`) on the dispersed bubble volume
+//    fraction $\phi = \text{dye.a}$ so light entering the creamy foam head scatters softly across
+//    the foam-stout interface into a warm amber-caramel subsurface glow.
+// 3. **Nested Dielectric Fresnel Reflections ($n_{\text{air}} = 1.0 \to n_{\text{glass}} = 1.52 \to n_{\text{stout}} = 1.34$)**:
+//    Computes Schlick's Fresnel reflectance at grazing angles along the curved glass walls.
 fn shade_guinness_pour(uv: vec2<f32>, dye: vec4<f32>, obs: vec4<f32>) -> vec3<f32> {
     let bg_pub = vec3<f32>(0.035, 0.030, 0.038);
 
-    // Outside the pint glass (`obs.x > 0.65`): render warm pub backdrop with thick glass base & rim.
+    // Outside the pint glass (`obs.x > 0.65`): render warm pub backdrop with dielectric glass rim & base.
     if params.enable_obstacles != 0u && obs.x > 0.15 {
         let glass_rim = exp(-pow((obs.x - 0.48) * 7.0, 2.0));
         let base_foot = smoothstep(0.90, 0.94, uv.y) * smoothstep(0.24, 0.18, abs(uv.x - 0.5));
-        let glass_col = vec3<f32>(0.36, 0.38, 0.42) * glass_rim + vec3<f32>(0.16, 0.17, 0.20) * base_foot;
+        let glass_col = vec3<f32>(0.38, 0.40, 0.44) * glass_rim + vec3<f32>(0.16, 0.17, 0.20) * base_foot;
         if obs.x > 0.65 {
             return bg_pub + glass_col;
         }
     }
 
-    let foam_head = clamp(dye.r, 0.0, 1.0);
-    let bubble_density = clamp(dye.a, 0.0, 1.5);
+    let phi = clamp(dye.a, 0.0, 1.0);
+    let foam_dryness = clamp(dye.r, 0.0, 1.0);
 
-    // Rich ruby-mahogany stout base: Guinness is actually a deep ruby red when backlit!
-    // We model subsurface ruby transmission through the lower/center glass plus cylindrical
-    // glass highlights so the settled pint has rich depth and contrast against the backdrop.
-    let radial_center = 1.0 - clamp(abs(uv.x - 0.5) * 3.2, 0.0, 1.0);
-    let stout_mahogany = vec3<f32>(0.075, 0.016, 0.006);
-    let ruby_backlit = vec3<f32>(0.24, 0.036, 0.010)
-        * smoothstep(0.30, 0.88, uv.y)
-        * (0.45 + 0.55 * radial_center);
-    let stout_body = stout_mahogany + ruby_backlit;
+    // Multi-scale subsurface scattering kernel on bubble volume fraction $\phi$:
+    let s1 = params.inv_dye_size * 2.0;
+    let s2 = params.inv_dye_size * 7.5;
+    let phi_near = 0.25 * (
+        bilerp(dye_tex, uv + vec2<f32>(s1.x, 0.0), params.dye_size).a +
+        bilerp(dye_tex, uv - vec2<f32>(s1.x, 0.0), params.dye_size).a +
+        bilerp(dye_tex, uv + vec2<f32>(0.0, s1.y), params.dye_size).a +
+        bilerp(dye_tex, uv - vec2<f32>(0.0, s1.y), params.dye_size).a
+    );
+    let phi_wide = 0.25 * (
+        bilerp(dye_tex, uv + vec2<f32>(s2.x, 0.0), params.dye_size).a +
+        bilerp(dye_tex, uv - vec2<f32>(s2.x, 0.0), params.dye_size).a +
+        bilerp(dye_tex, uv + vec2<f32>(0.0, s2.y), params.dye_size).a +
+        bilerp(dye_tex, uv - vec2<f32>(0.0, s2.y), params.dye_size).a
+    );
+    let phi_sss = 0.50 * phi + 0.30 * phi_near + 0.20 * phi_wide;
 
-    // Cascading golden-tan nitrogen micro-bubble waves (`dye.a`).
-    let caramel_cascade = vec3<f32>(0.58, 0.34, 0.15);
-    let tan_wave        = vec3<f32>(0.84, 0.64, 0.39);
-    let t_caramel = 1.0 - exp(-bubble_density * 2.2);
-    let t_tan     = 1.0 - exp(-max(bubble_density - 0.22, 0.0) * 2.0);
-    var liquid_col = mix(stout_body, caramel_cascade, t_caramel);
-    liquid_col = mix(liquid_col, tan_wave, t_tan);
+    // 1. Spectral Beer-Lambert Ruby Transmission through the stout cylinder:
+    let r_cyl = clamp(abs(uv.x - 0.5) / 0.28, 0.0, 1.0);
+    let chord_depth = sqrt(max(1.0 - r_cyl * r_cyl * 0.72, 0.15)) * mix(1.25, 0.62, smoothstep(0.35, 0.90, uv.y));
+    let sigma_a = vec3<f32>(2.15, 13.5, 34.0);
+    let backlit_light = vec3<f32>(0.52, 0.38, 0.28);
+    let stout_body = vec3<f32>(0.025, 0.006, 0.003) + backlit_light * exp(-sigma_a * chord_depth);
 
-    // Packed creamy ivory foam head (`dye.r`) that grows downward from the top rim as bubbles arrive.
-    let cream_head = vec3<f32>(0.97, 0.92, 0.82);
-    let head_shadow = vec3<f32>(0.82, 0.72, 0.56);
-    let foam_shade = mix(head_shadow, cream_head, smoothstep(0.45, 0.85, foam_head));
-    liquid_col = mix(liquid_col, foam_shade, smoothstep(0.20, 0.65, foam_head));
+    // 2. Multiple Subsurface Scattering in the cascading nitrogen bubble cloud (`0 < phi < 0.62`):
+    let caramel_sss = vec3<f32>(0.62, 0.36, 0.15);
+    let tan_cascade = vec3<f32>(0.86, 0.67, 0.42);
+    let t_sss  = 1.0 - exp(-phi_sss * 3.8);
+    let t_wave = 1.0 - exp(-max(phi - 0.08, 0.0) * 4.2);
+    var liquid_col = mix(stout_body, caramel_sss, t_sss);
+    liquid_col = mix(liquid_col, tan_cascade, t_wave);
 
-    // Cylindrical 3D pint glass highlights along the left and right glass curves.
-    let glass_spec_left  = exp(-pow((uv.x - 0.27) * 18.0, 2.0)) * 0.09;
-    let glass_spec_right = exp(-pow((uv.x - 0.74) * 22.0, 2.0)) * 0.06;
-    liquid_col += vec3<f32>(0.95, 0.90, 0.85) * (glass_spec_left + glass_spec_right);
+    // 3. Viscoelastic Creamy Foam Head (`phi > 0.58` & capillary drainage `foam_dryness`):
+    let wet_crema  = vec3<f32>(0.85, 0.74, 0.56);
+    let dry_ivory  = vec3<f32>(0.97, 0.93, 0.84);
+    let foam_fraction = smoothstep(0.52, 0.72, max(phi_sss, foam_dryness * 0.85));
+    let foam_col = mix(wet_crema, dry_ivory, smoothstep(0.58, 0.85, max(phi, foam_dryness)));
+    liquid_col = mix(liquid_col, foam_col, foam_fraction);
+
+    // 4. Nested Dielectric Fresnel Reflections ($F(\theta) = F_0 + (1 - F_0)(1 - \cos\theta)^5$):
+    let cos_theta = sqrt(max(1.0 - r_cyl * r_cyl * 0.88, 0.05));
+    let f0_glass = 0.042;
+    let fresnel = f0_glass + (1.0 - f0_glass) * pow(1.0 - cos_theta, 5.0);
+    let spec_band_l = exp(-pow((uv.x - 0.26) * 20.0, 2.0)) * 0.08;
+    let spec_band_r = exp(-pow((uv.x - 0.74) * 24.0, 2.0)) * 0.05;
+    liquid_col += vec3<f32>(0.96, 0.92, 0.86) * (fresnel * 0.35 + spec_band_l + spec_band_r);
 
     // Anti-aliased glass wall blend.
     if params.enable_obstacles != 0u && obs.x > 0.05 {
         let rim_highlight = exp(-pow((obs.x - 0.45) * 7.0, 2.0));
         let alpha = smoothstep(0.28, 0.62, obs.x);
-        liquid_col = mix(liquid_col, bg_pub, alpha) + vec3<f32>(0.32, 0.34, 0.38) * rim_highlight;
+        liquid_col = mix(liquid_col, bg_pub, alpha) + vec3<f32>(0.35, 0.37, 0.42) * rim_highlight;
     }
 
     return liquid_col;

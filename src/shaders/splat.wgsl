@@ -183,80 +183,12 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
 
-    // Scenario 2 (The Guinness Pour — Conservative Phase Separation & Stefan Foam Interface):
-    // - `dye.r`: Packed creamy foam head ($f \in [0, 1]$) floating at the top of the glass.
-    // - `dye.a`: Suspended nitrogen micro-bubbles ($b \in [0, 1]$) circulating in the stout.
-    //
-    // Why does the mixing end naturally?
-    // When rising micro-bubbles (`dye.a`) reach the top meniscus or the underside of the packed
-    // foam layer (`foam_above > 0.5`), buoyancy separates them from the horizontally turning liquid:
-    // the bubbles coalesce into the packed foam layer (`dye.r` grows toward maximum packing `1.0`)
-    // and are **removed** from the suspended bubble phase (`dye.a`). Once a cell reaches maximum
-    // packing (`foam > 0.7`), newly arriving bubbles accumulate in the cell immediately below it,
-    // driving the foam head downward while the liquid turning back toward the walls is stripped of
-    // bubbles until the entire pint settles to rest!
-    if params.scenario_mode == 2u {
-        let obs = bilerp(obs_in, uv, params.sim_size);
-        if obs.x < 0.5 {
-            var foam = dye.r;
-            var bubbles = dye.a;
-
-            // 1. Top meniscus nucleation (`uv.y in [0.065, 0.073]`): bubbles reaching the very top
-            //    surface separate out of the liquid to form the initial thin foam collar.
-            if uv.y >= 0.064 && uv.y <= 0.074 {
-                let b_below = bilerp(dye_in, uv + vec2<f32>(0.0, 0.020), params.dye_size).a;
-                foam = min(foam + max(bubbles, b_below) * 0.08, 1.0);
-            }
-
-            // 2. Stefan downward-propagating foam interface (`uv.y in [0.068, 0.168]`):
-            //    Sample `foam_above` slightly above `uv` (`uv.y - 0.0035`) and `bubbles_below` in
-            //    the rising liquid just beneath the interface (`uv.y + 0.030`).
-            //    When `foam_above > 0.60` and rising bubbles are arriving from below (`bubbles_below > 0.02`),
-            //    those arriving bubbles pack onto the underside of the foam head, driving the
-            //    creamy head boundary steadily downward until either the equilibrium head depth
-            //    (`uv.y ~ 0.165`) is reached or all bubbles in the pint have settled!
-            if uv.y > 0.068 && uv.y < 0.170 {
-                let foam_above = bilerp(dye_in, uv - vec2<f32>(0.0, 0.0035), params.dye_size).r;
-                let bubbles_below = bilerp(dye_in, uv + vec2<f32>(0.0, 0.030), params.dye_size).a;
-                let foam_left  = bilerp(dye_in, uv - vec2<f32>(0.006, 0.0), params.dye_size).r;
-                let foam_right = bilerp(dye_in, uv + vec2<f32>(0.006, 0.0), params.dye_size).r;
-
-                let depth_limit = smoothstep(0.170, 0.155, uv.y);
-                let at_interface = smoothstep(0.55, 0.80, foam_above) * depth_limit;
-                let arrival_flux = clamp(max(bubbles, bubbles_below), 0.0, 1.0);
-
-                // Grow foam toward full packing (1.0) at a rate proportional to arriving bubble flux.
-                let growth = arrival_flux * 0.035 * at_interface;
-                foam = min(foam + growth, 1.0);
-
-                // Horizontal gravity/surface-tension leveling keeps the bottom of the foam head flat.
-                let foam_horiz = 0.5 * (foam_left + foam_right);
-                foam = mix(foam, foam_horiz, 0.20 * at_interface);
-            }
-
-            // 3. Phase separation in the top turning layer (`uv.y < 0.20` or inside `foam > 0.3`):
-            //    As the central rising plume hits the underside of the foam head and turns sideways
-            //    toward the glass walls, buoyancy strips the bubbles out of the liquid into the foam
-            //    head so the liquid returning down the walls is bubble-depleted!
-            if foam > 0.30 {
-                bubbles *= (1.0 - 0.18 * smoothstep(0.30, 0.75, foam));
-            } else if uv.y < 0.20 {
-                let near_head = bilerp(dye_in, uv - vec2<f32>(0.0, 0.025), params.dye_size).r;
-                bubbles *= (1.0 - 0.035 * smoothstep(0.3, 0.8, near_head));
-            }
-
-            dye = vec4<f32>(foam, 0.0, dye.b, max(bubbles, 0.0));
-        }
-    }
-
     if params.splat_active != 0u && params.obstacle_brush_mode == 0u {
         let aspect = params.dye_size.x * params.inv_dye_size.y;
         let weight = gaussian_splat(uv, params.splat_pos, params.splat_radius, aspect);
-        if params.scenario_mode == 2u {
-            // In Guinness mode, dragging the mouse injects a fresh burst of nitrogen micro-bubbles (`.a`)
-            // and dissolved gas (`.g`) without painting solid foam in the middle of the glass!
-            dye.a = clamp(dye.a + weight * 0.9, 0.0, 1.5);
-            dye.g = clamp(dye.g + weight * 0.5, 0.0, 1.0);
+        if params.bubble_slip_velocity > 0.0 {
+            // When dispersed bubble drift-flux is active, mouse pouring injects dispersed phase (`.a`).
+            dye.a = clamp(dye.a + weight * 0.45, 0.0, 1.0);
         } else {
             dye = clamp(dye + params.splat_color * weight, vec4<f32>(0.0), vec4<f32>(4.0));
         }
