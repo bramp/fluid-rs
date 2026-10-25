@@ -968,7 +968,11 @@ impl FluidSolver {
         }
 
         // Pass 2: Vorticity Confinement (`compute_curl` + `apply_vorticity`).
-        if self.enable_vorticity_confinement || self.params.display_mode == DisplayMode::Curl as u32
+        // Also compute `curl` in 3D RiverRocks mode (`scenario_mode == 1`) so 3D water surface
+        // waves and dimples respond directly to shedding von Kármán vortices!
+        if self.enable_vorticity_confinement
+            || self.params.display_mode == DisplayMode::Curl as u32
+            || (self.velocity.depth > 1 && self.params.scenario_mode == 1)
         {
             let curl_bg = self.create_pp_bg(
                 device,

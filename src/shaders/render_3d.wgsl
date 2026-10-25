@@ -43,20 +43,37 @@ fn sample_env_sky(rd: vec3<f32>) -> vec3<f32> {
     return mix(horizon, zenith, clamp(rd.y * 0.5 + 0.5, 0.0, 1.0)) + vec3<f32>(0.98, 0.92, 0.82) * (sun * 0.4 + studio_strip);
 }
 
-// Evaluates the `webgpu-water`-style dynamic free-surface wave height at horizontal `(u, w)` in `[0, 1]^2`.
-// Couples the pressure field $p$, velocity curl/speed, and capillary ripples into a physical water surface.
+// Evaluates the physical free-surface water elevation at horizontal `(u, w)` in `[0, 1]^2`.
+//
+// Zero fake sine/cosine waves! Surface elevation is driven 100% by the actual Navier-Stokes
+// simulation fields:
+// 1. **Stagnation Bow Waves & Wake Troughs ($\Delta h_p \propto p_{\text{local}} - \bar{p}(u)$)**:
+//    Subtracting the background linear channel pressure gradient $\bar{p}(u)$ isolates the local
+//    hydrodynamic pressure perturbation: water piles up into a physical bow wave (`p_pert > 0`)
+//    where flow stagnates against the front of a boulder, and dips into a depression trough
+//    (`p_pert < 0`) in the low-pressure separation wake behind the boulder and inside vortex cores!
+// 2. **Vorticity / Turbulence Surface Dimples ($\Delta h_\omega \propto -|\boldsymbol{\omega}|^2$)**:
+//    In real rivers, shedding von Kármán eddies and turbulent shear layers create localized
+//    centrifugal pressure drops that dimple and ripple the free surface along the vortex street.
 fn eval_water_surface_height(u: f32, w: f32) -> f32 {
     let s_dims = sim_dims();
-    let sample_uvw = vec3<f32>(u, 0.35, w);
+    let sample_uvw = vec3<f32>(u, w, 0.5);
     let p = trilerp(pressure_tex, sample_uvw, s_dims).x;
-    let vel = trilerp(vel_tex, sample_uvw, s_dims).xyz;
-    let t = f32(params.frame_counter) * 0.045;
 
-    let capillary = 0.0045 * sin(u * 28.0 - t * 2.4 + w * 9.0) * cos(w * 24.0 + t * 1.7)
-        + 0.0025 * sin((u + w) * 44.0 - t * 3.8);
-    let pressure_wave = clamp(p * 0.00018, -0.045, 0.055);
-    let wake_wave = clamp((vel.y * -0.00025) + length(vel.xz) * 0.00012 * sin(u * 36.0 - t * 3.1), -0.03, 0.03);
-    return 0.16 + pressure_wave + wake_wave + capillary;
+    // Subtract the background linear channel pressure ramp $P_{\text{head}}(1 - u)$ so the
+    // river has a level mean depth and only local rock/turbulence pressure anomalies raise/lower the surface.
+    let drag = max(1.0 - params.velocity_dissipation, 0.002);
+    let p_head = drag * params.inflow_velocity * params.sim_size.x;
+    let p_background = p_head * (1.0 - u);
+    let p_pert = p - p_background;
+
+    // Sample local vorticity $\boldsymbol{\omega} = \nabla \times \mathbf{u}$ and vertical/transverse shear:
+    let curl_vec = trilerp(curl_tex, sample_uvw, s_dims).xyz;
+    let vort_mag = length(curl_vec);
+
+    let bow_and_wake_h = clamp(p_pert * 0.00055, -0.045, 0.055);
+    let vortex_dimple = -clamp(vort_mag * 0.0035, 0.0, 0.028);
+    return 0.16 + bow_and_wake_h + vortex_dimple;
 }
 
 // Evaluates subtle 3D boundary markers (Source = emerald glow, Drain = amber glow)
@@ -180,26 +197,36 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         }
     }
 
-    // 3. Refracted Pool Floor / Riverbed with `webgpu-water` Sunlight Caustics
+    // 3. Open-Channel Riverbed & Sky Backdrop (No vertical pool walls!):
+    //    Only rays that actually point downward onto the riverbed floor (`floor_pos.y <= -0.475`)
+    //    receive riverbed tiles and refracted sunlight caustics. Rays that exit through the open
+    //    sides above the riverbed blend smoothly into the sky/water horizon!
     if transmittance > 0.01 {
-        let floor_pos = ro + rd * t_end;
-        let floor_uv = vec2<f32>(floor_pos.x + 0.5, floor_pos.z + 0.5);
+        let exit_pos = ro + rd * t_end;
+        if exit_pos.y <= -0.475 && rd.y < -1e-4 {
+            let t_floor = (-0.48 - ro.y) / rd.y;
+            let floor_pos = ro + rd * t_floor;
+            let floor_uv = clamp(vec2<f32>(floor_pos.x + 0.5, floor_pos.z + 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 
-        let eps = 0.014;
-        let hc  = eval_water_surface_height(floor_uv.x, floor_uv.y);
-        let hx1 = eval_water_surface_height(clamp(floor_uv.x + eps, 0.0, 1.0), floor_uv.y);
-        let hx0 = eval_water_surface_height(clamp(floor_uv.x - eps, 0.0, 1.0), floor_uv.y);
-        let hz1 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y + eps, 0.0, 1.0));
-        let hz0 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y - eps, 0.0, 1.0));
-        let laplacian_h = (hx1 + hx0 + hz1 + hz0 - 4.0 * hc) / (eps * eps);
-        let caustic = clamp(1.0 - laplacian_h * 0.045, 0.25, 2.6);
-        let caustic_glow = pow(caustic, 1.8);
+            // Caustics only form where the water surface is physically curved by rocks or turbulence ($\nabla^2 h \ne 0$).
+            let eps = 0.016;
+            let hc  = eval_water_surface_height(floor_uv.x, floor_uv.y);
+            let hx1 = eval_water_surface_height(clamp(floor_uv.x + eps, 0.0, 1.0), floor_uv.y);
+            let hx0 = eval_water_surface_height(clamp(floor_uv.x - eps, 0.0, 1.0), floor_uv.y);
+            let hz1 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y + eps, 0.0, 1.0));
+            let hz0 = eval_water_surface_height(floor_uv.x, clamp(floor_uv.y - eps, 0.0, 1.0));
+            let laplacian_h = (hx1 + hx0 + hz1 + hz0 - 4.0 * hc) / (eps * eps);
+            let caustic = clamp(1.0 - laplacian_h * 0.035, 0.55, 2.1);
 
-        let tile_grid = abs(fract(floor_uv * 12.0) - 0.5);
-        let grout = smoothstep(0.44, 0.49, max(tile_grid.x, tile_grid.y));
-        let base_tile = mix(vec3<f32>(0.16, 0.46, 0.58), vec3<f32>(0.08, 0.24, 0.34), grout);
-        let floor_col = base_tile * caustic_glow * 0.85;
-        accum_col += transmittance * floor_col;
+            let base_bed = vec3<f32>(0.10, 0.28, 0.36);
+            let floor_col = base_bed * caustic * 0.85;
+            accum_col += transmittance * floor_col;
+        } else {
+            // Ray exited through the open sides of the river channel: show the sky/horizon backdrop
+            // instead of projecting vertical wall stripes!
+            let bg_col = select(sample_env_sky(rd) * 0.45, vec3<f32>(0.06, 0.26, 0.38), hit_surface);
+            accum_col += transmittance * bg_col;
+        }
     }
 
     var out_col = accum_col + surface_spec;
