@@ -189,25 +189,29 @@ fn overlay_boundary_and_cursor_markers(uv: vec2<f32>, base_color: vec3<f32>, obs
 
     var color = base_color;
 
+    // 1. Liquid Source (Inlet) visual indicator (`obs.y > 0.1`):
+    //    Draws a subtle emerald-cyan glowing rim & gentle flow chevrons pointing along `obs.zw`.
     if obs.x < 0.25 && obs.y > 0.10 {
         let strength = smoothstep(0.10, 0.65, obs.y);
         let dir = select(vec2<f32>(1.0, 0.0), normalize(obs.zw), length(obs.zw) > 0.1);
         let perp = vec2<f32>(-dir.y, dir.x);
-        let along = dot(uv * params.sim_size, dir);
-        let across = abs(fract(dot(uv * params.sim_size, perp) * 0.08) - 0.5);
-        let chevron = 0.5 + 0.5 * sin((along * 0.45 - across * 4.5));
+        let t = f32(params.frame_counter) * 0.08;
+        let along = dot(uv * 24.0, dir) - t;
+        let across = abs(fract(dot(uv * 10.0, perp)) - 0.5);
+        let chevron = 0.5 + 0.5 * sin(along * 6.28318 - across * 4.5);
         let edge_rim = smoothstep(0.10, 0.45, obs.y) * (1.0 - smoothstep(0.55, 0.92, obs.y));
         let source_col = vec3<f32>(0.10, 0.92, 0.68) * (0.35 + 0.65 * chevron) + vec3<f32>(0.4, 1.0, 0.85) * edge_rim;
-        color = mix(color, source_col, strength * 0.48);
+        color = mix(color, source_col, strength * 0.30);
     }
 
+    // 2. Liquid Drain (Outlet / Sink) visual indicator (`obs.y < -0.1`):
+    //    Draws a subtle warm amber/coral sink rim showing where liquid exits.
     if obs.x < 0.25 && obs.y < -0.10 {
         let strength = smoothstep(0.10, 0.65, -obs.y);
-        let p_px = uv * params.sim_size;
-        let grate = 0.5 + 0.5 * sin((p_px.x + p_px.y) * 0.65) * sin((p_px.x - p_px.y) * 0.65);
+        let grate = 0.5 + 0.5 * sin((uv.x + uv.y) * 90.0) * sin((uv.x - uv.y) * 90.0);
         let edge_rim = smoothstep(0.10, 0.45, -obs.y) * (1.0 - smoothstep(0.55, 0.92, -obs.y));
-        let drain_col = mix(vec3<f32>(0.02, 0.01, 0.02), vec3<f32>(0.95, 0.38, 0.20), grate * 0.55 + edge_rim * 0.8);
-        color = mix(color, drain_col, strength * 0.62);
+        let drain_col = mix(vec3<f32>(0.02, 0.01, 0.02), vec3<f32>(0.95, 0.38, 0.20), grate * 0.45 + edge_rim * 0.8);
+        color = mix(color, drain_col, strength * 0.35);
     }
 
     let aspect = params.sim_size.x * params.inv_sim_size.y;
@@ -304,6 +308,58 @@ fn eval_water_surface_height(u: f32, w: f32) -> f32 {
     return 0.16 + pressure_wave + wake_wave + capillary;
 }
 
+// Evaluates subtle 3D boundary markers (Source = emerald glow, Drain = amber glow, Cursor = 3D ring)
+// on the water surface or pool floor at horizontal simulation coordinates `sim_uv` in `[0, 1]^2`.
+fn eval_3d_surface_markers(sim_uv: vec2<f32>, base_col: vec3<f32>) -> vec3<f32> {
+    if (params.use_f32_bilerp & 2u) == 0u {
+        return base_col;
+    }
+
+    var col = base_col;
+    let obs = trilerp(obs_tex, vec3<f32>(sim_uv, 0.5), sim_dims());
+
+    // 1. Subtle 3D Source indicator on the water/floor (`obs.y > 0.1`):
+    if obs.x < 0.25 && obs.y > 0.10 {
+        let strength = smoothstep(0.10, 0.65, obs.y);
+        let dir = select(vec2<f32>(1.0, 0.0), normalize(obs.zw), length(obs.zw) > 0.1);
+        let perp = vec2<f32>(-dir.y, dir.x);
+        let t = f32(params.frame_counter) * 0.08;
+        let along = dot(sim_uv * 24.0, dir) - t;
+        let across = abs(fract(dot(sim_uv * 10.0, perp)) - 0.5);
+        let chevron = smoothstep(0.15, 0.65, 0.5 + 0.5 * sin(along * 6.28318 - across * 5.0));
+        let source_col = vec3<f32>(0.12, 0.95, 0.72) * (0.4 + 0.6 * chevron);
+        col = mix(col, source_col, strength * 0.35);
+    }
+
+    // 2. Subtle 3D Drain indicator on the water/floor (`obs.y < -0.1`):
+    if obs.x < 0.25 && obs.y < -0.10 {
+        let strength = smoothstep(0.10, 0.65, -obs.y);
+        let grate = 0.5 + 0.5 * sin((sim_uv.x + sim_uv.y) * 90.0) * sin((sim_uv.x - sim_uv.y) * 90.0);
+        let drain_col = mix(vec3<f32>(0.05, 0.02, 0.02), vec3<f32>(0.98, 0.42, 0.20), grate * 0.65);
+        col = mix(col, drain_col, strength * 0.38);
+    }
+
+    // 3. 3D Brush Reticle projected directly onto the water/vessel surface around `params.splat_pos`:
+    let dist = length(sim_uv - params.splat_pos);
+    let target_r = select(params.splat_radius, params.splat_radius * 1.5, params.obstacle_brush_mode != 0u);
+    let ring = exp(-pow((dist - target_r) / 0.0055, 2.0));
+    if ring > 0.02 {
+        var ring_col = vec3<f32>(0.96, 0.93, 0.86);
+        if params.obstacle_brush_mode == 1u {
+            ring_col = vec3<f32>(0.65, 0.72, 0.80);
+        } else if params.obstacle_brush_mode == 2u {
+            ring_col = vec3<f32>(1.0, 0.30, 0.30);
+        } else if params.obstacle_brush_mode == 3u {
+            ring_col = vec3<f32>(0.15, 0.98, 0.70);
+        } else if params.obstacle_brush_mode == 4u {
+            ring_col = vec3<f32>(0.98, 0.45, 0.20);
+        }
+        col = mix(col, ring_col, ring * 0.75);
+    }
+
+    return col;
+}
+
 // Renders the 3D `webgpu-water` Pool / River with Rocks scene:
 // - Refracted & reflected dynamic free-surface water waves with Fresnel equations
 // - Underwater riverbed pebbles & tile mosaic illuminated by refracted directional sunlight caustics
@@ -323,6 +379,7 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
     var transmittance = 1.0;
     var hit_surface = false;
     var surface_spec = vec3<f32>(0.0);
+    var surface_sim_uv = vec2<f32>(-1.0);
     var refracted_rd = rd;
 
     for (var i = 0; i < num_steps; i = i + 1) {
@@ -355,6 +412,7 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         if pos.y <= water_h {
             if !hit_surface {
                 hit_surface = true;
+                surface_sim_uv = vec2<f32>(uvw.x, uvw.z);
                 let eps = 0.012;
                 let hx1 = eval_water_surface_height(clamp(uvw.x + eps, 0.0, 1.0), uvw.z);
                 let hx0 = eval_water_surface_height(clamp(uvw.x - eps, 0.0, 1.0), uvw.z);
@@ -411,7 +469,6 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         let caustic = clamp(1.0 - laplacian_h * 0.045, 0.25, 2.6);
         let caustic_glow = pow(caustic, 1.8);
 
-        // Procedural pool tiles / riverbed stones
         let tile_grid = abs(fract(floor_uv * 12.0) - 0.5);
         let grout = smoothstep(0.44, 0.49, max(tile_grid.x, tile_grid.y));
         let base_tile = mix(vec3<f32>(0.16, 0.46, 0.58), vec3<f32>(0.08, 0.24, 0.34), grout);
@@ -419,14 +476,17 @@ fn render_3d_water_pool(ro: vec3<f32>, rd: vec3<f32>, t_bounds: vec2<f32>) -> ve
         accum_col += transmittance * floor_col;
     }
 
-    return accum_col + surface_spec;
+    var out_col = accum_col + surface_spec;
+    if surface_sim_uv.x >= 0.0 {
+        out_col = eval_3d_surface_markers(surface_sim_uv, out_col);
+    }
+    return out_col;
 }
 
 // Renders a 3D Cylindrical Container (Preset 0: Milk in Coffee Mug, Preset 2: Guinness Pint Glass)
 // or 3D Volumetric Tank by raymarching through `dye_tex` (`texture_3d<f32>`) and `obs_tex`.
 fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
-    let aspect = params.sim_size.x * params.inv_sim_size.y;
-    let ndc = vec2<f32>((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
     let yaw = params.camera_yaw;
     let pitch = params.camera_pitch;
@@ -453,7 +513,6 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
         return bg;
     }
 
-    // In `RiverRocks` mode (`scenario_mode == 1`), use the `webgpu-water` free-surface wave & caustics renderer!
     if params.scenario_mode == 1u && params.display_mode == 0u {
         return render_3d_water_pool(ro, rd, t_hit);
     }
@@ -469,6 +528,7 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
     var transmittance = 1.0;
     var glass_spec = vec3<f32>(0.0);
     var entered_vessel = false;
+    var entry_sim_uv = vec2<f32>(-1.0);
 
     for (var i = 0; i < num_steps; i = i + 1) {
         let t = t_start + (f32(i) + 0.5) * dt_step;
@@ -480,6 +540,7 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
 
         if !entered_vessel && !is_solid {
             entered_vessel = true;
+            entry_sim_uv = uvw.xy;
             let r_norm = normalize(vec3<f32>(pos.x, 0.0, pos.z));
             let cos_theta = abs(dot(rd, r_norm));
             let fresnel = 0.04 + 0.96 * pow(1.0 - cos_theta, 5.0);
@@ -509,7 +570,6 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
             sample_col = signed_heatmap(w * 0.08);
             density = clamp(w * 0.25, 0.0, 6.0);
         } else if params.scenario_mode == 2u || params.display_mode == 7u {
-            // 3D Volumetric Guinness Pint Glass (Ruby Beer-Lambert + Subsurface Scattering + Creamy Foam Head)
             let phi = clamp(dye.a, 0.0, 1.0);
             let foam_dry = clamp(dye.r, 0.0, 1.0);
             let stout_ruby = vec3<f32>(0.36, 0.04, 0.01);
@@ -519,7 +579,6 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
             sample_col = mix(mix(stout_ruby, cascade_tan, clamp(phi * 2.2, 0.0, 1.0)), creamy_head, is_foam);
             density = 2.6 + phi * 5.5 + foam_dry * 8.0;
         } else {
-            // 3D Volumetric Milk in Coffee / Custom Tank
             let m = max(dye.r, max(dye.g, dye.b));
             let espresso = vec3<f32>(0.07, 0.035, 0.02);
             let caramel = vec3<f32>(0.62, 0.34, 0.14);
@@ -536,15 +595,17 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
         }
     }
 
-    return accum_col + bg * transmittance + glass_spec;
+    var final_col = accum_col + bg * transmittance + glass_spec;
+    if entry_sim_uv.x >= 0.0 {
+        final_col = eval_3d_surface_markers(entry_sim_uv, final_col);
+    }
+    return final_col;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if is_3d_mode() {
-        let col_3d = render_3d_volume(in.uv);
-        let obs_slice = sample_obs_2d(in.uv);
-        return vec4<f32>(overlay_boundary_and_cursor_markers(in.uv, col_3d, obs_slice), 1.0);
+        return vec4<f32>(render_3d_volume(in.uv), 1.0);
     }
 
     let dye = sample_dye_2d(in.uv);

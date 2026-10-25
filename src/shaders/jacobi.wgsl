@@ -74,7 +74,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let obs_here = textureLoad(obs_in, coords, 0);
-    if is_obstacle_solid(obs_here) || is_drain_cell(obs_here) {
+    if is_obstacle_solid(obs_here) {
+        textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    if is_drain_cell(obs_here) && params.scenario_mode != 1u {
         textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -92,7 +96,11 @@ fn sor_red_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let obs_here = textureLoad(obs_in, coords, 0);
-    if is_obstacle_solid(obs_here) || is_drain_cell(obs_here) {
+    if is_obstacle_solid(obs_here) {
+        textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    if is_drain_cell(obs_here) && params.scenario_mode != 1u {
         textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -116,7 +124,11 @@ fn sor_black_main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let obs_here = textureLoad(obs_in, coords, 0);
-    if is_obstacle_solid(obs_here) || is_drain_cell(obs_here) {
+    if is_obstacle_solid(obs_here) {
+        textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    if is_drain_cell(obs_here) && params.scenario_mode != 1u {
         textureStore(pressure_out, coords, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }

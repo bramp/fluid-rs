@@ -131,14 +131,13 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
     var dye = textureLoad(dye_in, coords, 0);
     let obs_here = trilerp(obs_in, uvw, sim_dims());
 
-    if is_drain_cell(obs_here) {
+    // Only absorb dye at user-painted drains outside the River's open right outflow edge (`uvw.x < 0.96`).
+    // In `RiverRocks` mode, dye at the right edge already flows smoothly out of the open boundary!
+    if is_drain_cell(obs_here) && (params.scenario_mode != 1u || uvw.x < 0.95) {
         dye *= 0.65;
     }
 
     // Milestone 13: River Surface Bubbles, Whitewater Foam & Wake Air Entrainment!
-    // In `RiverRocks` mode (`scenario_mode == 1`), when fast river water shears past a solid
-    // boulder (`0.02 < obs_near < 0.48`), turbulent air entrainment nucleates buoyant whitewater
-    // surface foam/bubbles in `dye.a` that ride the wake eddies downstream and gradually pop!
     if params.scenario_mode == 1u && !is_obstacle_solid(obs_here) {
         let local_vel = trilerp(vel_in, uvw, sim_dims()).xyz;
         let speed = length(local_vel);
@@ -153,17 +152,17 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
             dye.a = clamp(dye.a + wake_foam, 0.0, 1.0);
             dye = vec4<f32>(mix(dye.rgb, vec3<f32>(0.92, 0.96, 1.0), wake_foam * 0.65), dye.a);
         }
-        // Whitewater surface bubbles slowly pop as they travel downstream (`dye.a *= 0.992`).
         dye.a *= 0.992;
     }
 
-    if is_source_cell(obs_here) {
+    let is_river_left_inlet = params.scenario_mode == 1u && uvw.x < 0.04 && uvw.y > 0.06 && uvw.y < 0.94;
+    if is_source_cell(obs_here) || is_river_left_inlet {
         let local_vel = trilerp(vel_in, uvw, sim_dims()).xy;
         let spray_dir = select(vec2<f32>(1.0, 0.0), normalize(obs_here.zw), length(obs_here.zw) > 0.1);
         let forward_speed = dot(local_vel, spray_dir);
         let flow_gate = clamp(forward_speed / max(params.inflow_velocity * 0.4, 15.0), 0.0, 1.0);
 
-        if params.scenario_mode == 1u && uvw.x < 0.03 {
+        if is_river_left_inlet {
             if flow_gate > 0.01 {
                 let band_coord = uvw.y * 9.0;
                 let band_idx = i32(floor(band_coord));
@@ -181,7 +180,10 @@ fn splat_dye(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                     target_dye = vec4<f32>(stream_col * profile * 1.15, 0.0);
                 }
-                dye = mix(dye, target_dye, flow_gate * 0.35);
+                // Continuous left-edge Dirichlet boundary condition for the 7 river ribbons (`mix = 1.0` at `x = 0`)
+                // so advection never leaves dark/aliased gaps between frames!
+                let edge_blend = clamp(smoothstep(0.04, 0.01, uvw.x) * flow_gate, 0.0, 1.0);
+                dye = mix(dye, target_dye, edge_blend);
             }
         } else if params.bubble_slip_velocity > 0.0 {
             dye.a = mix(dye.a, 1.0, 0.25);

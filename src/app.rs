@@ -164,6 +164,10 @@ impl AppState {
     }
 
     /// Projects a 2D viewport `uv` through the 3D orbit camera into normalized `[0, 1]^3` UVW volume coordinates.
+    ///
+    /// Matches the exact first-surface intersection of `render_3d_volume` and `render_3d_water_pool`
+    /// in `src/shaders/render.wgsl` so the 3D brush reticle and fluid/obstacle strokes land at the
+    /// exact pixel under the mouse cursor!
     fn screen_uv_to_volume_uvw(&self, uv: Vec2) -> Vec3 {
         if !self.is_3d_mode {
             return Vec3::new(uv.x, uv.y, 0.5);
@@ -187,31 +191,74 @@ impl AppState {
         let fov_scale = 1.75;
         let rd = (forward * fov_scale + right * ndc.x + up * ndc.y).normalize_or_zero();
 
-        // Intersect ray with the plane passing through the origin perpendicular to `forward`
-        // (`t = -ro.dot(forward) / rd.dot(forward)`), or with the horizontal water surface plane in RiverRocks mode!
-        let hit_p = if self.scenario_mode == ScenarioMode::RiverRocks && rd.y.abs() > 1e-3 {
+        // 1. In `RiverRocks` mode (`scenario_mode == 1`), intersect the horizontal water surface plane `y = 0.16`:
+        if self.scenario_mode == ScenarioMode::RiverRocks && rd.y.abs() > 1e-3 {
             let t_water = ((0.16 - ro.y) / rd.y).max(0.1);
-            ro + rd * t_water
-        } else {
-            let denom = rd.dot(forward).max(0.1);
-            let t_mid = -ro.dot(forward) / denom;
-            ro + rd * t_mid
-        };
-
-        if self.scenario_mode == ScenarioMode::RiverRocks {
-            // In 3D River Pool mode, map horizontal `(x, z)` to `(u, v)` and depth into `w`!
-            Vec3::new(
+            let hit_p = ro + rd * t_water;
+            return Vec3::new(
                 (hit_p.x + 0.5).clamp(0.02, 0.98),
                 (hit_p.z + 0.5).clamp(0.02, 0.98),
                 0.35,
-            )
-        } else {
-            Vec3::new(
-                (hit_p.x + 0.5).clamp(0.02, 0.98),
-                (0.5 - hit_p.y).clamp(0.02, 0.98),
-                (hit_p.z + 0.5).clamp(0.05, 0.95),
-            )
+            );
         }
+
+        // 2. In `MilkCoffee` or `Guinness` mode, intersect the front of the cylinder (`x^2 + z^2 = R^2`)
+        //    or top meniscus (`y = 0.43`), falling back to the front of the `[-0.48, 0.48]^3` AABB:
+        let inv_rd = Vec3::new(
+            1.0 / if rd.x.abs() < 1e-6 { 1e-6 } else { rd.x },
+            1.0 / if rd.y.abs() < 1e-6 { 1e-6 } else { rd.y },
+            1.0 / if rd.z.abs() < 1e-6 { 1e-6 } else { rd.z },
+        );
+        let t0 = (Vec3::splat(-0.48) - ro) * inv_rd;
+        let t1 = (Vec3::splat(0.48) - ro) * inv_rd;
+        let tmin = t0.min(t1);
+        let tmax = t0.max(t1);
+        let t_near = tmin.x.max(tmin.y).max(tmin.z).max(0.0);
+        let t_far = tmax.x.min(tmax.y).min(tmax.z);
+
+        let mut hit_p = if t_near < t_far {
+            // Step slightly inside the vessel/box from `t_near`
+            ro + rd * (t_near + 0.12 * (t_far - t_near))
+        } else {
+            let denom = rd.dot(forward).max(0.1);
+            ro + rd * (-ro.dot(forward) / denom)
+        };
+
+        // For cylindrical vessels (MilkCoffee mug `R = 0.40`, Guinness pint `R = 0.28`),
+        // ray-cylinder intersection finds the exact front wall hit:
+        if self.scenario_mode == ScenarioMode::MilkCoffee
+            || self.scenario_mode == ScenarioMode::Guinness
+        {
+            let r_cyl = if self.scenario_mode == ScenarioMode::Guinness {
+                0.28
+            } else {
+                0.40
+            };
+            let a = rd.x * rd.x + rd.z * rd.z;
+            let b = 2.0 * (ro.x * rd.x + ro.z * rd.z);
+            let c = ro.x * ro.x + ro.z * ro.z - r_cyl * r_cyl;
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 && a > 1e-5 {
+                let t_cyl = (-b - disc.sqrt()) / (2.0 * a);
+                if t_cyl > 0.0 {
+                    let p_cyl = ro + rd * (t_cyl + 0.04);
+                    if (-0.43..=0.43).contains(&p_cyl.y) {
+                        hit_p = p_cyl;
+                    } else if rd.y < -1e-3 {
+                        let t_top = (0.43 - ro.y) / rd.y;
+                        if t_top > 0.0 {
+                            hit_p = ro + rd * t_top;
+                        }
+                    }
+                }
+            }
+        }
+
+        Vec3::new(
+            (hit_p.x + 0.5).clamp(0.02, 0.98),
+            (0.5 - hit_p.y).clamp(0.02, 0.98),
+            (hit_p.z + 0.5).clamp(0.05, 0.95),
+        )
     }
 
     /// Processes a single [`WindowEvent`] from `winit`.
