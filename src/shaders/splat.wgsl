@@ -10,11 +10,14 @@
 @group(0) @binding(6) var obs_out: texture_storage_3d<rgba32float, write>;
 
 // Evaluates an isotropic 2D/3D Gaussian falloff $\exp(-\|\mathbf{x} - \mathbf{c}\|^2 / r^2)$.
+// In 3D mode, stretches the Z falloff (`diff.z *= 0.35`) so pouring/stirring reaches deep into the 3D mug!
 fn gaussian_splat_3d(uvw: vec3<f32>, center: vec3<f32>, radius: f32, aspect: f32) -> f32 {
     var diff = uvw - center;
     diff.x *= aspect;
     if !is_3d_mode() {
         diff.z = 0.0;
+    } else {
+        diff.z *= 0.35;
     }
     let dist_sq = dot(diff, diff);
     return exp(-dist_sq / max(radius * radius, 1e-6));

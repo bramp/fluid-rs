@@ -34,9 +34,9 @@ impl ScenarioMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::MilkCoffee => "☕ 1. Milk in Coffee",
-            Self::RiverRocks => "🪨 2. River with Rocks",
-            Self::Guinness => "🍺 3. The Guinness Pour",
-            Self::Sandbox => "🛠️ 4. Custom Sandbox (Build Your Own)",
+            Self::RiverRocks => "🌊 2. River with Rocks",
+            Self::Guinness => "● 3. The Guinness Pour",
+            Self::Sandbox => "⚙ 4. Custom Sandbox (Build Your Own)",
         }
     }
 

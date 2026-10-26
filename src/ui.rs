@@ -63,9 +63,9 @@ impl AppState {
 
                     ui.horizontal(|ui| {
                         if ui
-                            .selectable_label(self.is_3d_mode, "🧊 3D Volumetric")
+                            .selectable_label(self.is_3d_mode, "[3D] Volumetric")
                             .on_hover_text(
-                                "Full 3D Navier-Stokes & Drift-Flux solver (64³ physics / 128³ dye) with 3D volumetric raymarching, webgpu-water free-surface waves & caustics, and Right-Click camera orbit.",
+                                "Full 3D Navier-Stokes & Drift-Flux solver (64³ physics) with 3D volumetric raymarching, shallow-water free-surface waves & caustics, and Right-Click camera orbit.",
                             )
                             .clicked()
                             && !self.is_3d_mode
@@ -73,7 +73,7 @@ impl AppState {
                             actions.requested_dimension_toggle = Some(true);
                         }
                         if ui
-                            .selectable_label(!self.is_3d_mode, "🖼️ 2D Classic")
+                            .selectable_label(!self.is_3d_mode, "[2D] Classic")
                             .on_hover_text(
                                 "High-resolution 2D Eulerian solver (512² physics / 1024²–2048² dye) for ultra-crisp 2D cross-section experiments.",
                             )
@@ -84,7 +84,7 @@ impl AppState {
                         }
                     });
                     if self.is_3d_mode {
-                        ui.small("🖱️ Left-Drag: Pour/Draw | Right-Drag: Orbit 3D | Scroll: Zoom");
+                        ui.small("Left-Drag: Pour/Draw | Right-Drag: Orbit 3D | Scroll: Zoom");
                     }
                     ui.separator();
 
@@ -114,8 +114,8 @@ impl AppState {
 
                     ui.horizontal(|ui| {
                         let reset_label = match self.scenario_mode {
-                            ScenarioMode::Guinness => "🍺 Re-Pour Fresh Pint",
-                            _ => "🔄 Reset Preset",
+                            ScenarioMode::Guinness => "↻ Re-Pour Fresh Pint",
+                            _ => "↻ Reset Preset",
                         };
                         if ui
                             .button(reset_label)

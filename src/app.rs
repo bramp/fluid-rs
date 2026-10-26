@@ -212,14 +212,13 @@ impl AppState {
                                     [sim_uv.x, sim_uv.y]
                                 };
                             self.solver.params.splat_active = 1;
+                            self.gpu.window.request_redraw();
                         }
                     } else if state == ElementState::Released {
                         self.mouse_down = false;
                         self.last_mouse_uv = None;
-                        if !self.right_mouse_down || self.is_3d_mode {
-                            self.solver.params.splat_active = 0;
-                        }
                     }
+                    self.render_frame_immediately_on_web();
                 }
                 MouseButton::Right => {
                     if state == ElementState::Pressed && !egui_response.consumed {
@@ -241,8 +240,13 @@ impl AppState {
                             self.solver.params.splat_active = 0;
                         }
                     }
+                    self.render_frame_immediately_on_web();
                 }
-                _ => {}
+                _ => {
+                    if egui_response.consumed {
+                        self.render_frame_immediately_on_web();
+                    }
+                }
             },
             WindowEvent::MouseWheel { delta, .. } => {
                 if !egui_response.consumed && self.is_3d_mode {
@@ -286,9 +290,13 @@ impl AppState {
                             let delta = (sim_uv - prev) * sim_scale * self.splat_force;
                             self.last_mouse_uv = Some(sim_uv);
                             self.solver.params.splat_pos = [sim_uv.x, sim_uv.y];
-                            self.solver.params.splat_vel = [delta.x, delta.y];
+                            // Accumulate velocity across all CursorMoved events within the same frame!
+                            self.solver.params.splat_vel[0] += delta.x;
+                            self.solver.params.splat_vel[1] += delta.y;
                         }
                         self.solver.params.splat_active = 1;
+                        self.gpu.window.request_redraw();
+                        self.render_frame_immediately_on_web();
                     } else {
                         self.solver.params.splat_active = 0;
                     }
@@ -336,6 +344,18 @@ impl AppState {
                 target_dye_d,
             );
         }
+    }
+
+    /// No-op on native desktop, where `winit` delivers `WindowEvent::RedrawRequested` unthrottled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_frame_immediately_on_web(&mut self) {}
+
+    /// Immediately renders a frame on WebAssembly so interactive mouse input and UI clicks
+    /// update the simulation and canvas even when the browser throttles `requestAnimationFrame`
+    /// in backgrounded tabs.
+    #[cfg(target_arch = "wasm32")]
+    fn render_frame_immediately_on_web(&mut self) {
+        self.render_frame();
     }
 
     /// Executes one full frame: builds the `egui` UI, dispatches fluid compute passes,
@@ -486,14 +506,17 @@ impl AppState {
             );
         }
 
-        // If the mouse button is held down without moving, zero the velocity delta in fluid mode
-        // or collapse the capsule segment `[a, b]` to `[pos, pos]` in obstacle mode.
-        if self.mouse_down || self.right_mouse_down {
-            if self.solver.params.obstacle_brush_mode != 0 {
-                self.solver.params.splat_vel = self.solver.params.splat_pos;
-            } else {
-                self.solver.params.splat_vel = [0.0, 0.0];
-            }
+        // After `solver.step` has consumed this frame's splat impulse:
+        // - If the mouse button was already released, clear `splat_active = 0`.
+        // - If the mouse button is still held down without moving, zero the velocity delta in fluid mode
+        //   or collapse the capsule segment `[a, b]` to `[pos, pos]` in obstacle mode.
+        if !self.mouse_down && (!self.right_mouse_down || self.is_3d_mode) {
+            self.solver.params.splat_active = 0;
+            self.solver.params.splat_vel = [0.0, 0.0];
+        } else if self.solver.params.obstacle_brush_mode != 0 {
+            self.solver.params.splat_vel = self.solver.params.splat_pos;
+        } else {
+            self.solver.params.splat_vel = [0.0, 0.0];
         }
 
         // 2. Render the fluid simulation into the viewport region to the right of the side panel.
@@ -642,12 +665,21 @@ impl ApplicationHandler for FluidApp {
         }
 
         // Locate `<canvas id="fluid-canvas">` in index.html and attach our winit window to it.
-        let canvas = web_sys::window()
+        let win = web_sys::window();
+        let canvas = win
+            .as_ref()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id("fluid-canvas"))
             .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok());
 
-        let window_attrs = base_window_attributes().with_canvas(canvas);
+        let mut window_attrs = base_window_attributes().with_canvas(canvas);
+        if let Some(w) = &win
+            && let (Ok(width), Ok(height)) = (w.inner_width(), w.inner_height())
+            && let (Some(w_f), Some(h_f)) = (width.as_f64(), height.as_f64())
+        {
+            window_attrs = window_attrs
+                .with_inner_size(winit::dpi::LogicalSize::new(w_f.max(320.0), h_f.max(240.0)));
+        }
         let window = Arc::new(
             event_loop
                 .create_window(window_attrs)
@@ -658,7 +690,8 @@ impl ApplicationHandler for FluidApp {
         self.init_receiver = Some(rx);
         wasm_bindgen_futures::spawn_local(async move {
             match AppState::new(window.clone()).await {
-                Ok(state) => {
+                Ok(mut state) => {
+                    state.render_frame_immediately_on_web();
                     let _ = tx.send(state);
                     window.request_redraw();
                 }
@@ -683,6 +716,19 @@ impl ApplicationHandler for FluidApp {
 
         if let Some(state) = &mut self.state {
             state.handle_window_event(event_loop, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.state.is_none()
+            && let Some(rx) = &self.init_receiver
+            && let Ok(state) = rx.try_recv()
+        {
+            self.state = Some(state);
+            self.init_receiver = None;
+        }
+        if let Some(state) = &mut self.state {
+            state.gpu.window.request_redraw();
         }
     }
 }

@@ -599,15 +599,16 @@ fn render_3d_volume(uv: vec2<f32>) -> vec3<f32> {
             density = 3.2 + phi * 5.8 + foam_dry * 9.0;
         } else {
             // 3D Volumetric Milk in Coffee / Custom Tank:
-            // Two-stage Beer-Lambert espresso -> golden caramel -> steamed cream scattering!
+            // Translucent espresso base (`density = 0.42` when `m == 0`) so bright golden-caramel
+            // and steamed-cream ribbons inside the 3D mug shine vividly through the dark coffee!
             let m = max(dye.r, max(dye.g, dye.b));
-            let espresso = vec3<f32>(0.055, 0.028, 0.015);
-            let caramel = vec3<f32>(0.58, 0.31, 0.12);
-            let cream = clamp(dye.rgb, vec3<f32>(0.0), vec3<f32>(1.15));
-            let t_caramel = 1.0 - exp(-m * 2.5);
-            let t_cream = 1.0 - exp(-max(m - 0.12, 0.0) * 1.8);
+            let espresso = vec3<f32>(0.045, 0.022, 0.012);
+            let caramel = vec3<f32>(0.68, 0.38, 0.15);
+            let cream = clamp(dye.rgb * 1.15, vec3<f32>(0.0), vec3<f32>(1.25));
+            let t_caramel = 1.0 - exp(-m * 3.2);
+            let t_cream = 1.0 - exp(-max(m - 0.08, 0.0) * 2.4);
             sample_col = mix(mix(espresso, caramel, t_caramel), cream, t_cream * t_cream);
-            density = 1.65 + m * 6.8;
+            density = 0.42 + m * 14.0;
         }
 
         let a_step = 1.0 - exp(-density * dt_step);

@@ -119,10 +119,10 @@ impl BrushTool {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::FluidAndDye => "🌊 Pour & Stir",
-            Self::PaintObstacle => "🪨 Draw Wall / Rock",
+            Self::PaintObstacle => "■ Draw Wall / Rock",
             Self::PaintSource => "🚰 Draw Source (Inlet)",
-            Self::PaintDrain => "🕳️ Draw Drain (Outlet)",
-            Self::EraseObstacle => "🧽 Eraser",
+            Self::PaintDrain => "◎ Draw Drain (Outlet)",
+            Self::EraseObstacle => "× Eraser",
         }
     }
 
