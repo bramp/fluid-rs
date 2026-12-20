@@ -47,7 +47,7 @@ One-time repository setup:
    If the `github-pages` environment requires approval, approve the deployment
    in the workflow run.
 
-The app will be published at **https://bramp.github.io/fluid-rs/**. No custom
+The app will be published at **https://bramp.net/fluid-rs/**. No custom
 secrets, personal access token, or hosting service is required: the workflow uses
 GitHub's built-in `GITHUB_TOKEN` with scoped Pages deployment permissions. Asset
 URLs use the Pages base path, so the `/fluid-rs/` project subdirectory works.
